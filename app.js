@@ -1,316 +1,136 @@
-const state = {
-  data: null,
-  config: null,
-  runtimeAdapters: {},
-  expandedDay: null,
-  countdownTimer: null,
-  purchasedTickets: new Set(),
-  todos: []
-};
-
-const MODULE_NAMES = Object.freeze(["flights", "overview", "itinerary", "todo", "driving", "ledger"]);
-const SHARED_COLLECTIONS = Object.freeze(["todos", "tickets", "ledger"]);
-
-function normalizeTripConfig(raw = {}) {
-  if (!raw || typeof raw !== "object" || raw.schemaVersion !== "1.0.0") throw new Error("trip-data.json config.schemaVersion must be 1.0.0");
-  if (!raw.modules || typeof raw.modules !== "object") throw new Error("trip-data.json config must contain confirmed module switches");
-  const modules = Object.fromEntries(MODULE_NAMES.map((name) => {
-    if (typeof raw.modules[name] !== "boolean") throw new Error(`trip-data.json config.modules.${name} must be boolean`);
-    return [name, raw.modules[name]];
-  }));
-  const mode = raw?.persistence?.mode;
-  if (mode !== "local" && mode !== "d1") throw new Error("trip-data.json config.persistence.mode must be local or d1");
-  return {
-    ...raw,
-    modules,
-    persistence: {
-      ...(raw.persistence || {}),
-      mode,
-      ...(mode === "d1" ? { apiBase: raw.persistence.apiBase || "/api/trip", sharedCollections: [...new Set(raw.persistence.sharedCollections || [])].filter((name) => SHARED_COLLECTIONS.includes(name)) } : {})
-    }
-  };
-}
-
-function moduleEnabled(name) {
-  return Boolean(state.config && state.config.modules?.[name] === true);
-}
-
-function applyModuleConfig() {
-  document.querySelectorAll("[data-module]").forEach((element) => {
-    element.hidden = !moduleEnabled(element.dataset.module);
-  });
-  const visibleTravelLinks = [...document.querySelectorAll(".travel-navigation-menu [data-module]")].filter((link) => !link.hidden);
-  const travelNavigation = $("#travel-navigation");
-  if (travelNavigation) travelNavigation.hidden = visibleTravelLinks.length === 0;
-  document.documentElement.dataset.persistence = state.config.persistence.mode;
-  const hashModules = {
-    "#flights": "flights", "#route": "overview", "#itinerary": "itinerary",
-    "#drive": "driving", "#prep": "todo", "#ledger": "ledger", "#ledger-stats": "ledger"
-  };
-  const requestedModule = hashModules[location.hash];
-  if (requestedModule && !moduleEnabled(requestedModule)) {
-    const firstVisible = visibleTravelLinks[0]?.getAttribute("href") || "#top";
-    history.replaceState({ view: "travel" }, "", firstVisible);
-  }
-  window.dispatchEvent(new CustomEvent("travel-config:ready", { detail: { config: state.config } }));
-}
-
-const $ = (selector, root = document) => root.querySelector(selector);
-const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
-const escapeHtml = (value = "") => String(value).replace(/[&<>"']/g, (character) => ({
-  "&": "&amp;", "<": "&lt;", ">": "&gt;", "'": "&#39;", '"': "&quot;"
-})[character]);
-
-const airportCity = (airport) => airport.city || airport.airportCode;
-
-function localDateTime(date, time, _airportCode, utcOffset = "") {
-  return new Date(`${date}T${time}:00${utcOffset || "+00:00"}`);
-}
-
-function countdownParts(target, now = new Date()) {
-  const difference = target.getTime() - now.getTime();
-  if (difference <= 0) return { difference, days: 0, hours: 0, minutes: 0 };
-  const totalMinutes = Math.floor(difference / 60000);
-  return { difference, days: Math.floor(totalMinutes / 1440), hours: Math.floor((totalMinutes % 1440) / 60), minutes: totalMinutes % 60 };
-}
-
-function countdownText(target, completionText = "已出发") {
-  const value = countdownParts(target);
-  if (value.difference <= 0) return completionText;
-  if (value.days > 0) return `${value.days}天 ${String(value.hours).padStart(2, "0")}小时`;
-  if (value.hours > 0) return `${value.hours}小时 ${String(value.minutes).padStart(2, "0")}分`;
-  return `${Math.max(1, value.minutes)}分钟`;
-}
-
-function preciseCountdownText(target, completionText = "已出发") {
-  const difference = target.getTime() - Date.now();
-  if (difference <= 0) return completionText;
-  const totalSeconds = Math.floor(difference / 1000);
-  const days = Math.floor(totalSeconds / 86400);
-  const hours = Math.floor((totalSeconds % 86400) / 3600);
-  const minutes = Math.floor((totalSeconds % 3600) / 60);
-  const seconds = totalSeconds % 60;
-  const clock = [hours, minutes, seconds].map((value) => String(value).padStart(2, "0")).join(":");
-  return days > 0 ? `${days}天 ${clock}` : clock;
-}
-
-function formatDate(dateString, includeYear = false) {
-  const date = new Date(`${dateString}T12:00:00`);
-  const options = includeYear ? { year: "numeric", month: "long", day: "numeric" } : { month: "long", day: "numeric" };
-  return new Intl.DateTimeFormat("zh-CN", options).format(date);
-}
-
-function formatCompactDate(dateString) {
-  const [, month, day] = dateString.split("-");
-  return `${Number(month)}月${Number(day)}日`;
-}
-
-function todayForTrip() {
-  const timeZone = state.data?.metadata?.timeZone || Intl.DateTimeFormat().resolvedOptions().timeZone;
-  try {
-    return new Intl.DateTimeFormat("en-CA", { timeZone, year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
-  } catch {
-    return new Intl.DateTimeFormat("en-CA", { year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
-  }
-}
-
-function mapsSearch(query) {
-  return `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(query)}`;
-}
-
-function heroDestinationFor(trip) {
-  const destinations = (trip.countries || []).filter((country) => (trip.primaryDestinationCountries || []).includes(country.code));
-  const isDomestic = destinations.length > 0 && destinations.every((country) => country.code === "CN");
-  const customTitle = String(trip.heroTitle || "").trim();
-  if (customTitle) {
-    return { title: customTitle, eyebrow: String(trip.heroEyebrow || "").trim(), destinations, isDomestic };
-  }
-  if (isDomestic) {
-    const destination = String(trip.primaryDestinationName || trip.primaryDestinationCity || trip.citiesAndAreas?.[0] || "目的地待补充").trim();
-    return { title: destination, eyebrow: String(trip.primaryDestinationNameEn || trip.primaryDestinationCityEn || "DOMESTIC JOURNEY").trim(), destinations, isDomestic };
-  }
-  return {
-    title: destinations.map((country) => country.nameZh || country.name).join(" × ") || "目的地待补充",
-    eyebrow: destinations.map((country) => country.nameEn || country.name).filter(Boolean).join(" × "),
-    destinations, isDomestic
-  };
-}
-
-function renderHero() {
-  const { trip } = state.data;
-  if (trip.status === "uninitialized") {
-    document.title = state.data.metadata.title;
-    $("#trip-title").textContent = "旅行计划待生成";
-    $("#trip-eyebrow").textContent = "READY FOR YOUR JOURNEY";
-    $("#wordmark").innerHTML = "TRIP <span>· READY</span>";
-    $("#footer-mark").textContent = "TRIP · READY";
-    $("#route-day-count").textContent = "0 DAYS";
-    $("#trip-date").textContent = "等待旅行资料";
-    return;
-  }
-  const hero = heroDestinationFor(trip);
-  const { destinations } = hero;
-  const shortMark = destinations.map((country) => country.code).join(" / ");
-  const year = trip.startDate.slice(0, 4);
-  document.title = state.data.metadata.title;
-  $("#trip-title").textContent = hero.title;
-  $("#trip-eyebrow").textContent = hero.eyebrow;
-  $("#wordmark").innerHTML = `${escapeHtml(shortMark)} <span>· ${escapeHtml(year)}</span>`;
-  $("#footer-mark").textContent = `${shortMark} · ${year}`;
-  $("#route-day-count").textContent = `${trip.dayCount} DAYS`;
-  $("#trip-date").textContent = `${formatCompactDate(trip.startDate)} — ${formatCompactDate(trip.endDate)} · ${trip.dayCount}天`;
-}
-
-function journeyFlights(journeyId) {
-  return state.data.flights.filter((flight) => flight.journeyId === journeyId).sort((a, b) => a.sequence - b.sequence);
-}
-
-function journeyStatusAndTarget(flights) {
-  const now = new Date();
-  for (const flight of flights) {
-    const departure = localDateTime(flight.departure.date, flight.departure.time, flight.departure.airportCode, flight.departure.utcOffset);
-    const arrival = localDateTime(flight.arrival.date, flight.arrival.time, flight.arrival.airportCode, flight.arrival.utcOffset);
-    if (now < departure) return { target: departure, label: flight === flights[0] ? "距离起飞还剩" : "距离下一程起飞还剩", complete: false };
-    if (now < arrival) return { target: arrival, label: "飞行中 · 距抵达", complete: false };
-  }
-  return { target: null, label: "已抵达", complete: true };
-}
-
-function flightPlaceholderCard(journey, index) {
-  const missingFields = [...new Set(journey.missingFields || [])].map((field) => ({
-    carrierId: "航空公司", flightNumber: "航班号", departure: "起飞信息", arrival: "抵达信息"
-  })[field] || String(field || "待补充信息"));
-  return `<article class="flight-card flight-card--placeholder"><div class="flight-card__top"><span>FLIGHT ${String(index + 1).padStart(2, "0")} / ${String(state.data.flightJourneys.length).padStart(2, "0")}</span></div><div class="flight-placeholder"><span class="flight-placeholder__eyebrow">资料待补充</span><h3>航班信息待补充</h3><p>已按第二轮确认继续生成标准预览；系统没有猜测或伪造缺失的航班事实。</p>${missingFields.length ? `<ul>${missingFields.map((f) => `<li>${escapeHtml(f)}</li>`).join("")}</ul>` : ""}</div><div class="flight-card__countdown-row"><div class="flight-countdown"><span>当前状态</span><strong>待补充</strong></div></div></article>`;
-}
-
-function renderFlights() {
-  const journeys = state.data.flightJourneys;
-  $("#flight-carousel").innerHTML = journeys.map(flightPlaceholderCard).join("");
-  $("#flight-dots").innerHTML = journeys.map((_, i) => `<span class="carousel-dot${i === 0 ? " is-active" : ""}"></span>`).join("");
-  $("#flight-index").textContent = `1 / ${journeys.length}`;
-}
-
-function ticketsForDay(day) {
-  if (!moduleEnabled("itinerary")) return [];
-  return (state.data.ticketPlanning?.items || []).filter((t) => t.dayId ? t.dayId === day.id : t.day === day.day);
-}
-
-function isTicketPurchased(ticket) {
-  return ticket.purchaseStatus === "purchased" || state.purchasedTickets.has(ticket.id);
-}
-
-function ticketTitle(ticket) {
-  return ticket.name || ticket.attraction?.nameZh || ticket.attraction?.name || "门票详情";
-}
-
-function navigationDestinations(item) {
-  const policy = state.data.mapLinks?.navigationPolicy || { noNavigationTypes: [], selfNavigationTypes: [] };
-  if (policy.noNavigationTypes.includes(item.type)) return [];
-  const referencedPlaceIds = [...new Set([...(Array.isArray(item.placeIds) ? item.placeIds : []), ...(item.placeId ? [item.placeId] : [])])];
-  if (referencedPlaceIds.length) {
-    return referencedPlaceIds.map((pid) => state.data.places.find((p) => p.id === pid)).filter(Boolean).map((place) => ({
-      id: place.id, label: place.nameZh || place.name,
-      query: place.navigation?.query || `${place.nameZh || place.name}${place.cityOrArea ? `, ${place.cityOrArea}` : ""}`
-    }));
-  }
-  return [];
-}
-
-function dayCard(day) {
-  const today = todayForTrip();
-  const isToday = day.date === today;
-  const expanded = state.expandedDay === day.day;
-  const schedule = day.schedule.map((item) => {
-    const dests = navigationDestinations(item);
-    const mapLinks = dests.map((d) => `<button type="button" class="schedule-map-link" data-map-query="${escapeHtml(d.query)}" data-map-label="${escapeHtml(d.label)}">📍 ${escapeHtml(d.label)}</button>`).join("");
-    return `<li class="schedule-item"><span class="schedule-time">${escapeHtml(item.time)}</span><div class="schedule-content"><div class="schedule-text">${escapeHtml(item.text)}</div>${mapLinks ? `<div class="schedule-map-links">${mapLinks}</div>` : ""}</div></li>`;
-  }).join("");
-  return `<article class="day-card${isToday ? " is-today" : ""}" data-day="${day.day}"><span class="day-dot" aria-hidden="true"></span><button class="day-toggle" type="button" aria-expanded="${expanded}"><span><span class="day-meta">DAY ${String(day.day).padStart(2, "0")} · ${escapeHtml(formatCompactDate(day.date))}${isToday ? " · 今天" : ""}</span><span class="day-title">${escapeHtml(day.title)}</span><span class="day-locations">${escapeHtml(day.locations.join(" → "))}</span></span><span class="day-chevron" aria-hidden="true">+</span></button><div class="day-detail" ${expanded ? "" : "hidden"}><ol class="schedule">${schedule}</ol></div></article>`;
-}
-
-function currentTripDay() {
-  const today = todayForTrip();
-  return state.data.days.find((d) => d.date === today)?.day || null;
-}
-
-function renderTimeline() {
-  const today = currentTripDay();
-  state.expandedDay = today;
-  $("#day-count").textContent = `${state.data.days.length} DAYS`;
-  $("#timeline").innerHTML = state.data.days.map(dayCard).join("");
-  $("#timeline").onclick = (event) => {
-    const toggle = event.target.closest(".day-toggle");
-    if (!toggle) return;
-    const card = toggle.closest(".day-card");
-    const dayNumber = Number(card.dataset.day);
-    const wasExpanded = toggle.getAttribute("aria-expanded") === "true";
-    $$(".day-toggle", $("#timeline")).forEach((b) => b.setAttribute("aria-expanded", "false"));
-    $$(".day-detail", $("#timeline")).forEach((d) => { d.hidden = true; });
-    if (!wasExpanded) {
-      toggle.setAttribute("aria-expanded", "true");
-      $(`#day-detail-${dayNumber}`).hidden = false;
-      state.expandedDay = dayNumber;
-    } else { state.expandedDay = null; }
-  };
-}
-
-function renderTodoList() {
-  const completed = state.todos.filter((t) => t.completed).length;
-  $("#todo-progress").textContent = `${completed} / ${state.todos.length}`;
-  $("#todo-list").innerHTML = state.todos.length ? state.todos.map((todo) => `<div class="todo-item${todo.completed ? " is-complete" : ""}"><label><input type="checkbox" ${todo.completed ? "checked" : ""}><span class="todo-check">✓</span><span class="todo-text">${escapeHtml(todo.text)}</span></label><button type="button" class="todo-delete">删除</button></div>`).join("") : `<p class="todo-empty">还没有准备事项，添加第一项吧。</p>`;
-}
-
-function renderTravelPrep() {
-  renderTodoList();
-  $("#todo-form").onsubmit = (event) => {
-    event.preventDefault();
-    const input = $("#todo-input");
-    const text = input.value.trim();
-    if (!text) return;
-    state.todos.push({ id: `todo-${Date.now()}`, text, completed: false });
-    input.value = "";
-    renderTodoList();
-  };
-  $("#todo-list").onchange = (event) => {
-    const item = event.target.closest("[data-todo-id]") || event.target.closest(".todo-item");
-    if (!item || !event.target.matches("input[type='checkbox']")) return;
-    const idx = [...$("#todo-list").children].indexOf(item);
-    if (state.todos[idx]) state.todos[idx].completed = event.target.checked;
-    renderTodoList();
-  };
-  $("#todo-list").onclick = (event) => {
-    const button = event.target.closest(".todo-delete");
-    if (!button) return;
-    const item = button.closest(".todo-item");
-    const idx = [...$("#todo-list").children].indexOf(item);
-    state.todos.splice(idx, 1);
-    renderTodoList();
-  };
-}
-
-function loadTodoState() { state.todos = (state.data.preTrip?.packingItems || []).map((item, i) => ({ id: item.id || `pack-${i}`, text: item.text, completed: false })); }
-
-async function init() {
-  try {
-    const response = await fetch("trip-data.json", { cache: "no-store" });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    state.data = await response.json();
-    state.config = normalizeTripConfig(state.data.config);
-    window.TRAVEL_PLAN_DATA = state.data;
-    document.dispatchEvent(new CustomEvent("travel-data-ready", { detail: state.data }));
-    applyModuleConfig();
-    renderHero();
-    if (moduleEnabled("flights")) renderFlights();
-    if (moduleEnabled("overview") && typeof setupRouteExplorer === "function") setupRouteExplorer();
-    if (moduleEnabled("itinerary")) renderTimeline();
-    if (moduleEnabled("todo")) { loadTodoState(); renderTravelPrep(); }
-    if (moduleEnabled("ledger") && window.TravelLedger?.init) {
-      await window.TravelLedger.init({ tripId: state.data.metadata.tripId, config: state.config });
-    }
-  } catch (error) {
-    console.error("Travel data could not be loaded", error);
-    $("#loading-error").hidden = false;
-  }
-}
-
-document.addEventListener("DOMContentLoaded", init);
+const state={data:null,config:null,runtimeAdapters:{},expandedDay:null,countdownTimer:null,purchasedTickets:new Set,todos:[]},MODULE_NAMES=Object.freeze(["flights","overview","itinerary","todo","driving","ledger"]),SHARED_COLLECTIONS=Object.freeze(["todos","tickets","ledger"]);function normalizeTripConfig(e={}){if(!e||typeof e!=="object"||e.schemaVersion!=="1.0.0")throw new Error("trip-data.json config.schemaVersion must be 1.0.0");if(!e.modules||typeof e.modules!=="object")throw new Error("trip-data.json config must contain confirmed module switches");const t=Object.fromEntries(MODULE_NAMES.map(o=>{if(typeof e.modules[o]!=="boolean")throw new Error(`trip-data.json config.modules.${o} must be boolean`);return[o,e.modules[o]]})),n=e?.persistence?.mode;if(n!=="local"&&n!=="d1")throw new Error("trip-data.json config.persistence.mode must be local or d1");const a=n==="d1"?[...new Set(e.persistence.sharedCollections||[])]:[];if(n==="d1"&&(!a.length||a.some(o=>!SHARED_COLLECTIONS.includes(o))))throw new Error("D1 mode requires an explicit sharedCollections allowlist");const i=e.persistence.apiBase||"/api/trip";if(n==="d1"&&(!/^\/(?!\/)/.test(i)||i.includes("\\")||/[?#]/.test(i)))throw new Error("D1 apiBase must be a same-origin path");return{...e,modules:t,persistence:{...e.persistence||{},mode:n,...n==="d1"?{apiBase:i,sharedCollections:a}:{}}}}function moduleEnabled(e){return!!(state.config&&state.config.modules?.[e]===!0)}function applyModuleConfig(){document.querySelectorAll("[data-module]").forEach(i=>{i.hidden=!moduleEnabled(i.dataset.module)});const e=[...document.querySelectorAll(".travel-navigation-menu [data-module]")].filter(i=>!i.hidden),t=$("#travel-navigation");t&&(t.hidden=e.length===0),document.documentElement.dataset.persistence=state.config.persistence.mode;const a={"#flights":"flights","#route":"overview","#itinerary":"itinerary","#drive":"driving","#prep":"todo","#ledger":"ledger","#ledger-stats":"ledger"}[location.hash];if(a&&!moduleEnabled(a)){const i=e[0]?.getAttribute("href")||"#top";history.replaceState({view:"travel"},"",i)}window.dispatchEvent(new CustomEvent("travel-config:ready",{detail:{config:state.config}}))}const $=(e,t=document)=>t.querySelector(e),$$=(e,t=document)=>[...t.querySelectorAll(e)],escapeHtml=(e="")=>String(e).replace(/[&<>'"]/g,t=>({"&":"&amp;","<":"&lt;",">":"&gt;","'":"&#39;",'"':"&quot;"})[t]),airportCity=e=>e.city||e.airportCode;function localDateTime(e,t,n,a=""){return new Date(`${e}T${t}:00${a||"+00:00"}`)}function countdownParts(e,t=new Date){const n=e.getTime()-t.getTime();if(n<=0)return{difference:n,days:0,hours:0,minutes:0};const a=Math.floor(n/6e4);return{difference:n,days:Math.floor(a/1440),hours:Math.floor(a%1440/60),minutes:a%60}}function countdownText(e,t="\u5DF2\u51FA\u53D1"){const n=countdownParts(e);return n.difference<=0?t:n.days>0?`${n.days}\u5929 ${String(n.hours).padStart(2,"0")}\u5C0F\u65F6`:n.hours>0?`${n.hours}\u5C0F\u65F6 ${String(n.minutes).padStart(2,"0")}\u5206`:`${Math.max(1,n.minutes)}\u5206\u949F`}function preciseCountdownText(e,t="\u5DF2\u51FA\u53D1"){const n=e.getTime()-Date.now();if(n<=0)return t;const a=Math.floor(n/1e3),i=Math.floor(a/86400),o=Math.floor(a%86400/3600),r=Math.floor(a%3600/60),d=a%60,s=[o,r,d].map(c=>String(c).padStart(2,"0")).join(":");return i>0?`${i}\u5929 ${s}`:s}function formatDate(e,t=!1){const n=new Date(`${e}T12:00:00`),a=t?{year:"numeric",month:"long",day:"numeric"}:{month:"long",day:"numeric"};return new Intl.DateTimeFormat("zh-CN",a).format(n)}function formatCompactDate(e){const[,t,n]=e.split("-");return`${Number(t)}\u6708${Number(n)}\u65E5`}function todayForTrip(){const e=state.data?.metadata?.timeZone||Intl.DateTimeFormat().resolvedOptions().timeZone;try{return new Intl.DateTimeFormat("en-CA",{timeZone:e,year:"numeric",month:"2-digit",day:"2-digit"}).format(new Date)}catch{return new Intl.DateTimeFormat("en-CA",{year:"numeric",month:"2-digit",day:"2-digit"}).format(new Date)}}function mapsSearch(e){return`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(e)}`}function heroDestinationFor(e){const t=(e.countries||[]).filter(i=>(e.primaryDestinationCountries||[]).includes(i.code)),n=t.length>0&&t.every(i=>i.code==="CN"),a=String(e.heroTitle||"").trim();return a?{title:a,eyebrow:String(e.heroEyebrow||"").trim(),destinations:t,isDomestic:n}:n?{title:String(e.primaryDestinationName||e.primaryDestinationCity||e.citiesAndAreas?.[0]||"\u76EE\u7684\u5730\u5F85\u8865\u5145").trim(),eyebrow:String(e.primaryDestinationNameEn||e.primaryDestinationCityEn||"DOMESTIC JOURNEY").trim(),destinations:t,isDomestic:n}:{title:t.map(i=>i.nameZh||i.name).join(" \xD7 ")||"\u76EE\u7684\u5730\u5F85\u8865\u5145",eyebrow:t.map(i=>i.nameEn||i.name).filter(Boolean).join(" \xD7 "),destinations:t,isDomestic:n}}function renderHero(){const{trip:e}=state.data;if(e.status==="uninitialized"){document.title=state.data.metadata.title,$("#trip-title").textContent="\u65C5\u884C\u8BA1\u5212\u5F85\u751F\u6210",$("#trip-eyebrow").textContent="READY FOR YOUR JOURNEY",$("#wordmark").innerHTML="TRIP <span>\xB7 READY</span>",$("#footer-mark").textContent="TRIP \xB7 READY",$("#route-day-count").textContent="0 DAYS",$("#trip-date").textContent="\u7B49\u5F85\u65C5\u884C\u8D44\u6599";return}const t=heroDestinationFor(e),{destinations:n}=t,a=n.map(o=>o.code).join(" / "),i=e.startDate.slice(0,4);document.title=state.data.metadata.title,$("#trip-title").textContent=t.title,$("#trip-eyebrow").textContent=t.eyebrow,$("#wordmark").innerHTML=`${escapeHtml(a)} <span>\xB7 ${escapeHtml(i)}</span>`,$("#footer-mark").textContent=`${a} \xB7 ${i}`,$("#route-day-count").textContent=`${e.dayCount} DAYS`,$("#trip-date").textContent=`${formatCompactDate(e.startDate)} \u2014 ${formatCompactDate(e.endDate)} \xB7 ${e.dayCount}\u5929`}function journeyFlights(e){return state.data.flights.filter(t=>t.journeyId===e).sort((t,n)=>t.sequence-n.sequence)}function journeyStatusAndTarget(e){const t=new Date;for(const n of e){const a=localDateTime(n.departure.date,n.departure.time,n.departure.airportCode,n.departure.utcOffset),i=localDateTime(n.arrival.date,n.arrival.time,n.arrival.airportCode,n.arrival.utcOffset);if(t<a)return{target:a,label:n===e[0]?"\u8DDD\u79BB\u8D77\u98DE\u8FD8\u5269":"\u8DDD\u79BB\u4E0B\u4E00\u7A0B\u8D77\u98DE\u8FD8\u5269",complete:!1};if(t<i)return{target:i,label:"\u98DE\u884C\u4E2D \xB7 \u8DDD\u62B5\u8FBE",complete:!1}}return{target:null,label:"\u5DF2\u62B5\u8FBE",complete:!0}}function relativeFlightDate(e,t){return e===t?formatCompactDate(e):Math.round((new Date(`${e}T12:00:00`)-new Date(`${t}T12:00:00`))/864e5)===1?"\u6B21\u65E5":formatCompactDate(e)}function flightStopMarkup(e,t,n){let a;if(t===0)a=`<span>${escapeHtml(relativeFlightDate(e.departure.date,n))}</span><b>${escapeHtml(e.departure.time)} \u51FA\u53D1</b>`;else if(t===e.totalStops-1)a=`<span>${escapeHtml(relativeFlightDate(e.arrival.date,n))}</span><b>${escapeHtml(e.arrival.time)} \u62B5\u8FBE</b>`;else{const i=e.nextFlight,o=i.connectionFromPrevious||{},r=o.calculatedFromSchedule||o.durationUsingTicketTimes||o.plannedDurationText||"\u4E2D\u8F6C";a=`
+      <span>${escapeHtml(e.arrival.time)} \u62B5\u8FBE</span>
+      <em>${escapeHtml(r)}</em>
+      <b>${escapeHtml(relativeFlightDate(i.departure.date,n))} ${escapeHtml(i.departure.time)}</b>
+      <span>\u8D77\u98DE</span>
+    `}return`
+    <div class="flight-stop${t>0&&t<e.totalStops-1?" is-transfer":""}">
+      <span class="flight-stop__code">${escapeHtml(e.airport.airportCode)}</span>
+      <span class="flight-stop__city">${escapeHtml(airportCity(e.airport))}</span>
+      <span class="flight-stop__dot" aria-hidden="true"></span>
+      <div class="flight-stop__timing">${a}</div>
+    </div>
+  `}function flightMissingFieldLabel(e){return{carrierId:"\u822A\u7A7A\u516C\u53F8",flightNumber:"\u822A\u73ED\u53F7",departure:"\u8D77\u98DE\u4FE1\u606F",arrival:"\u62B5\u8FBE\u4FE1\u606F",departurePlace:"\u51FA\u53D1\u673A\u573A",arrivalPlace:"\u62B5\u8FBE\u673A\u573A",departureTime:"\u8D77\u98DE\u65F6\u95F4",arrivalTime:"\u62B5\u8FBE\u65F6\u95F4",timeZone:"\u5F53\u5730\u65F6\u533A"}[e]||String(e||"\u5F85\u8865\u5145\u4FE1\u606F")}function flightPlaceholderCard(e,t){const n=[...new Set(e.missingFields||[])].map(flightMissingFieldLabel);return`
+    <article class="flight-card flight-card--placeholder" data-journey="${escapeHtml(e.id)}">
+      <div class="flight-card__top">
+        <span>FLIGHT ${String(t+1).padStart(2,"0")} / ${String(state.data.flightJourneys.length).padStart(2,"0")}</span>
+      </div>
+      <div class="flight-placeholder">
+        <span class="flight-placeholder__eyebrow">\u8D44\u6599\u5F85\u8865\u5145</span>
+        <h3>${escapeHtml(e.title||"\u822A\u73ED\u4FE1\u606F\u5F85\u8865\u5145")}</h3>
+        <p>\u5DF2\u6309\u7B2C\u4E8C\u8F6E\u786E\u8BA4\u7EE7\u7EED\u751F\u6210\u6807\u51C6\u9884\u89C8\uFF1B\u7CFB\u7EDF\u6CA1\u6709\u731C\u6D4B\u6216\u4F2A\u9020\u7F3A\u5931\u7684\u822A\u73ED\u4E8B\u5B9E\u3002</p>
+        ${n.length?`<ul>${n.map(a=>`<li>${escapeHtml(a)}</li>`).join("")}</ul>`:""}
+      </div>
+      <div class="flight-card__countdown-row">
+        <div class="flight-countdown" data-countdown-journey="${escapeHtml(e.id)}" data-placeholder="true">
+          <span>\u5F53\u524D\u72B6\u6001</span>
+          <strong>\u5F85\u8865\u5145</strong>
+        </div>
+      </div>
+    </article>
+  `}function flightDurationText(e){const t=localDateTime(e.departure.date,e.departure.time,e.departure.airportCode,e.departure.utcOffset),n=localDateTime(e.arrival.date,e.arrival.time,e.arrival.airportCode,e.arrival.utcOffset),a=Math.round((n.getTime()-t.getTime())/6e4);if(!Number.isFinite(a)||a<=0)return"";const i=Math.floor(a/60),o=a%60;return i?o?`${i}\u5C0F\u65F6${o}\u5206\u949F`:`${i}\u5C0F\u65F6`:`${o}\u5206\u949F`}function flightCard(e,t){const n=journeyFlights(e.id);if(e.placeholder||e.status==="missing"||e.status==="pending"||!n.length||n.some(c=>c.placeholder))return flightPlaceholderCard(e,t);const a=n[0],i=n[n.length-1],o=journeyStatusAndTarget(n),r=o.complete?"\u5DF2\u5B8C\u6210":preciseCountdownText(o.target,"\u5373\u5C06\u51FA\u53D1"),d=[{airport:a.departure,departure:a.departure},...n.map((c,u)=>({airport:c.arrival,arrival:c.arrival,nextFlight:n[u+1]}))],s=[];return d.forEach((c,u)=>{if(s.push(flightStopMarkup({...c,totalStops:d.length},u,a.departure.date)),u<n.length){const f=n[u],l=flightDurationText(f);s.push(`
+        <div class="flight-segment">
+          <span>${escapeHtml(f.flightNumber)}</span>
+          <em>${escapeHtml(l)}</em>
+          <i aria-hidden="true">\u2192</i>
+        </div>
+      `)}}),`
+    <article class="flight-card" data-journey="${escapeHtml(e.id)}">
+      <div class="flight-card__top">
+        <span>FLIGHT ${String(t+1).padStart(2,"0")} / ${String(state.data.flightJourneys.length).padStart(2,"0")}</span>
+      </div>
+      <div class="flight-card__airlines">${escapeHtml([...new Set(n.map(c=>c.airline.nameZh||c.airline.name))].join(" \xB7 "))}</div>
+      <div class="flight-flow" style="--route-columns: ${d.map((c,u)=>u<d.length-1?"minmax(0,1fr) minmax(34px,.5fr)":"minmax(0,1fr)").join(" ")}">
+        ${s.join("")}
+      </div>
+      <div class="flight-card__countdown-row">
+        <div class="flight-countdown" data-countdown-journey="${escapeHtml(e.id)}">
+          <span>${escapeHtml(o.label)}</span>
+          <strong>${escapeHtml(r)}</strong>
+        </div>
+      </div>
+    </article>
+  `}function renderFlights(){const e=state.data.flightJourneys;$("#flight-carousel").innerHTML=e.map(flightCard).join(""),$("#flight-dots").innerHTML=e.map((a,i)=>`<span class="carousel-dot${i===0?" is-active":""}"></span>`).join(""),$("#flight-index").textContent=`1 / ${e.length}`;const t=$("#flight-carousel");let n=!1;t.addEventListener("scroll",()=>{n||(n=!0,requestAnimationFrame(()=>{const a=$$(".flight-card",t),i=t.scrollLeft+t.clientWidth/2;let o=0,r=1/0;a.forEach((d,s)=>{const c=d.offsetLeft+d.offsetWidth/2;Math.abs(c-i)<r&&(r=Math.abs(c-i),o=s)}),$$(".carousel-dot",$("#flight-dots")).forEach((d,s)=>d.classList.toggle("is-active",s===o)),$("#flight-index").textContent=`${o+1} / ${e.length}`,n=!1}))},{passive:!0})}function updateFlightCountdowns(){state.data.flightJourneys.forEach(e=>{const t=$(`[data-countdown-journey="${e.id}"]`);if(!t||t.dataset.placeholder==="true"||e.placeholder)return;const n=journeyStatusAndTarget(journeyFlights(e.id));$("strong",t).textContent=n.complete?"\u5DF2\u5B8C\u6210":preciseCountdownText(n.target,"\u5373\u5C06\u51FA\u53D1"),$("span",t).textContent=n.label})}function costText(e){return e.amount!==void 0?`${e.item} \xB7 ${e.currency} ${e.amount}`:e.standard!==void 0&&e.standard!==null?`${e.item} \xB7 ${e.currency} ${e.standard}`:e.discounted!==void 0&&e.discounted!==null?`${e.item} \xB7 ${e.currency} ${e.discounted}`:e.amountOptions?`${e.item} \xB7 ${e.currency} ${e.amountOptions.join(" / ")}`:e.item}function ticketsForDay(e){return moduleEnabled("itinerary")?(state.data.ticketPlanning?.items||[]).filter(t=>t.dayId?t.dayId===e.id:t.day===e.day):[]}function ticketsForSchedule(e,t){if(!moduleEnabled("itinerary"))return[];const n=ticketsForDay(e);if(Array.isArray(t.ticketIds))return n.filter(i=>t.ticketIds.includes(i.id));if(t.id){const i=n.filter(o=>(o.scheduleItemIds||o.itemIds||[]).includes(t.id));if(i.length)return i}const a=String(t.text||t.title||"").toLocaleLowerCase();return n.filter(i=>(i.scheduleMatchTerms||[]).some(o=>a.includes(o.toLocaleLowerCase())))}function isTicketPurchased(e){return e.purchaseStatus==="purchased"||state.purchasedTickets.has(e.id)}function ticketRequirement(e){return{"advance-required":"\u9700\u63D0\u524D\u8D2D\u7968","advance-recommended":"\u5EFA\u8BAE\u9884\u7EA6","needs-confirmation":"\u8D2D\u7968\u65B9\u5F0F\u5F85\u786E\u8BA4"}[e.requirement]||"\u95E8\u7968\u4FE1\u606F"}function ticketTitle(e){return e.name||e.attraction?.nameZh||e.attraction?.name||"\u95E8\u7968\u8BE6\u60C5"}function ticketGuidance(e){const t=e.guidance||e.notes||[];return Array.isArray(t)?t.join("\xB7"):String(t||"")}function ticketDocument(e){const t=e.document||e.booking?.document;if(t&&typeof t=="object")return{url:t.url||t.path||"",type:t.type||"",label:t.label||"\u67E5\u770B\u7968\u636E"};const n=e.documentUrl||e.booking?.documentUrl||"";return n?{url:n,type:"",label:e.documentLabel||"\u67E5\u770B\u7968\u636E"}:null}function inlineTicketMarkup(e){const t=isTicketPurchased(e),n=ticketTitle(e);return`
+    <div class="schedule-ticket ${t?"is-purchased":`is-${escapeHtml(e.requirement)}`}" data-inline-ticket="${escapeHtml(e.id)}">
+      <label class="schedule-ticket__toggle">
+        <input type="checkbox" value="${escapeHtml(e.id)}" ${t?"checked":""} aria-label="${t?"\u53D6\u6D88\u5DF2\u8D2D\u7968":"\u6807\u8BB0\u4E3A\u5DF2\u8D2D\u7968"}\uFF1A${escapeHtml(n)}">
+        <span class="schedule-ticket__check" aria-hidden="true">\u2713</span>
+        <span class="schedule-ticket__content">
+          <span class="schedule-ticket__status">${t?"\u5DF2\u8D2D\u7968":escapeHtml(ticketRequirement(e))}</span>
+          <strong>${escapeHtml(n)}</strong>
+          <small>${escapeHtml(ticketGuidance(e))}</small>
+        </span>
+      </label>
+      <button type="button" class="schedule-ticket__open" data-ticket-open="${escapeHtml(e.id)}" aria-haspopup="dialog" aria-controls="ticket-dialog">\u67E5\u770B</button>
+    </div>`}function dayCard(e){const t=todayForTrip(),n=e.date===t,a=state.expandedDay===e.day,i=e.schedule.map(u=>{const l=navigationDestinations(u).map(m=>`
+      <button type="button" class="schedule-map-link" data-map-query="${escapeHtml(m.query)}" data-map-url="${escapeHtml(m.url||"")}" data-map-label="${escapeHtml(m.label)}" aria-haspopup="dialog" aria-controls="place-map" aria-label="\u67E5\u770B ${escapeHtml(m.label)} \u7684\u5730\u56FE">\u{1F4CD} ${escapeHtml(m.label)}</button>
+    `).join(""),p=ticketsForSchedule(e,u).map(inlineTicketMarkup).join("");return`
+      <li class="schedule-item">
+        <span class="schedule-time">${escapeHtml(u.time)}</span>
+        <div class="schedule-content">
+          <div class="schedule-text">${escapeHtml(u.text)}</div>
+          ${p}
+          ${l?`<div class="schedule-map-links">${l}</div>`:""}
+        </div>
+      </li>
+    `}).join(""),o=[...e.notes||[],...e.sourceDateLabelConflict?[e.sourceDateLabelConflict]:[]],r=(e.costReferences||[]).map(u=>`<span class="cost-tag">${escapeHtml(costText(u))}</span>`).join(""),d=ticketsForDay(e),s=d.filter(u=>!isTicketPurchased(u)).length,c=d.length?`<span class="day-ticket-summary ${s?"has-pending":"is-complete"}">${s?`${s} \u9879\u5F85\u8D2D\u7968`:"\u95E8\u7968\u5DF2\u51C6\u5907"}</span>`:"";return`
+    <article class="day-card${n?" is-today":""}" data-day="${e.day}">
+      <span class="day-dot" aria-hidden="true"></span>
+      <button class="day-toggle" type="button" aria-expanded="${a}" aria-controls="day-detail-${e.day}">
+        <span>
+          <span class="day-meta">DAY ${String(e.day).padStart(2,"0")} \xB7 ${escapeHtml(formatCompactDate(e.date))}${n?" \xB7 \u4ECA\u5929":""}</span>
+          <span class="day-title">${escapeHtml(e.title)}</span>
+          <span class="day-locations">${escapeHtml(e.locations.join(" \u2192 "))}</span>
+          ${c}
+        </span>
+        <span class="day-chevron" aria-hidden="true">+</span>
+      </button>
+      <div class="day-detail" id="day-detail-${e.day}" ${a?"":"hidden"}>
+        <ol class="schedule">${i}</ol>
+        ${r?`<div class="costs">${r}</div>`:""}
+        ${o.map(u=>`<p class="detail-note">${escapeHtml(u)}</p>`).join("")}
+      </div>
+    </article>
+  `}function navigationDestinations(e){const t=state.data.mapLinks?.navigationPolicy||{noNavigationTypes:[],selfNavigationTypes:[]};if(t.noNavigationTypes.includes(e.type))return[];const n=[...new Set([...Array.isArray(e.placeIds)?e.placeIds:[],...e.placeId?[e.placeId]:[]])];if(n.length)return n.map(l=>state.data.places.find(p=>p.id===l)).filter(Boolean).map(l=>({id:l.id,label:l.nameZh||l.name,query:l.navigation?.query||l.googleMapsQuery||l.address||`${l.nameZh||l.name}${l.cityOrArea?`, ${l.cityOrArea}`:""}`,directUrl:!!(l.navigation?.url||l.googleMapsUrl),url:l.navigation?.url||l.googleMapsUrl||""}));const i=String(e.text||e.title||"").toLocaleLowerCase(),o=(state.data.mapLinks?.navigationPlaces||[]).filter(l=>l.matchTerms.some(p=>i.includes(p.toLocaleLowerCase()))).map(l=>({id:l.id,label:l.label,query:l.query,priority:l.priority||1,matchIndex:Math.max(...l.matchTerms.map(p=>i.lastIndexOf(p.toLocaleLowerCase())))})),r=o.reduce((l,p)=>Math.max(l,p.priority),0),d=r>1?o.filter(l=>l.priority===r):o,s=state.data.places.filter(l=>[l.name,l.nameZh].filter(Boolean).some(p=>i.includes(p.toLocaleLowerCase()))).map(l=>({id:l.id,label:l.nameZh||l.name,query:l.googleMapsUrl||[l.name,l.cityOrArea].filter(Boolean).join(", "),directUrl:!!l.googleMapsUrl,matchIndex:Math.max(...[l.name,l.nameZh].filter(Boolean).map(p=>i.lastIndexOf(p.toLocaleLowerCase())))})),c=state.data.restaurants.filter(l=>i.includes(l.name.toLocaleLowerCase())).map(l=>({id:`restaurant-${l.name}`,label:l.name,query:l.googleMapsUrl||`${l.name}, ${l.city}`,directUrl:!!l.googleMapsUrl,matchIndex:i.lastIndexOf(l.name.toLocaleLowerCase())})),u=d.filter(l=>l.priority>1);let f=u.length?[...u,...c]:s.length?[...s,...c]:[...d,...c];return f=f.filter((l,p,m)=>m.findIndex(g=>g.id===l.id)===p),t.selfNavigationTypes.includes(e.type)&&f.length>1&&!u.length?(f.sort((l,p)=>p.matchIndex-l.matchIndex),[f[0]]):f}function currentTripDay(){const e=todayForTrip();return state.data.days.find(t=>t.date===e)?.day||null}function renderTimeline(){const e=currentTripDay();state.expandedDay=e,$("#day-count").textContent=`${state.data.days.length} DAYS`,$("#timeline").innerHTML=state.data.days.map(dayCard).join(""),$("#timeline").onclick=t=>{const n=t.target.closest("[data-ticket-open]");if(n){openTicketDialog(n.dataset.ticketOpen,n);return}const a=t.target.closest(".day-toggle");if(!a)return;const i=a.closest(".day-card"),o=Number(i.dataset.day),r=a.getAttribute("aria-expanded")==="true";$$(".day-toggle",$("#timeline")).forEach(d=>d.setAttribute("aria-expanded","false")),$$(".day-detail",$("#timeline")).forEach(d=>{d.hidden=!0}),r?state.expandedDay=null:(a.setAttribute("aria-expanded","true"),$(`#day-detail-${o}`).hidden=!1,state.expandedDay=o)},$("#timeline").onchange=t=>{const n=t.target.closest(".schedule-ticket input[type='checkbox']");n&&(n.checked?state.purchasedTickets.add(n.value):state.purchasedTickets.delete(n.value),saveTicketState(n.value,n.checked),updateInlineTicketState(n.value,n.checked))}}function updateInlineTicketState(e,t){const n=state.data.ticketPlanning.items.find(s=>s.id===e);if(!n)return;$$(`[data-inline-ticket="${e}"]`).forEach(s=>{s.classList.toggle("is-purchased",t),s.querySelector("input").checked=t,s.querySelector("input").setAttribute("aria-label",`${t?"\u53D6\u6D88\u5DF2\u8D2D\u7968":"\u6807\u8BB0\u4E3A\u5DF2\u8D2D\u7968"}\uFF1A${ticketTitle(n)}`),s.querySelector(".schedule-ticket__status").textContent=t?"\u5DF2\u8D2D\u7968":ticketRequirement(n)});const a=state.data.days.find(s=>n.dayId?s.id===n.dayId:s.day===n.day),i=a?$(`[data-day="${a.day}"]`):null,o=i?$(".day-ticket-summary",i):null,d=(a?ticketsForDay(a):[]).filter(s=>!isTicketPurchased(s)).length;o&&(o.textContent=d?`${d} \u9879\u5F85\u8D2D\u7968`:"\u95E8\u7968\u5DF2\u51C6\u5907",o.classList.toggle("has-pending",d>0),o.classList.toggle("is-complete",d===0))}async function loadTicketState(){state.purchasedTickets=new Set}function saveTicketState(e,t){return saveSharedChange("tickets",{id:e,completed:t},t?"upsert":"delete").catch(console.error)}function rentalStatus(e){const t=new Date(`${e.pickup.date}T${e.pickup.time}:00${e.pickup.utcOffset||"+00:00"}`),n=new Date(`${e.dropoff.date}T${e.dropoff.time}:00${e.dropoff.utcOffset||"+00:00"}`),a=new Date;return a<t?{label:"\u8DDD\u53D6\u8F66",target:t,complete:!1}:a<n?{label:"\u8DDD\u8FD8\u8F66",target:n,complete:!1}:{label:"\u5DF2\u8D85\u8FC7\u9884\u7EA6\u8FD8\u8F66\u65F6\u95F4",target:n,complete:!0}}function renderRental(){const e=state.data.groundTransport,t=e.rentalCar;$("#rental-provider-label").textContent=t.company;const n=rentalStatus(t),a=t.vehicle||{},i=t.price||{};$("#rental-card").innerHTML=`
+    <article class="rental-panel">
+      <div class="return-deadline">
+        <span class="return-deadline__label">\u91CD\u8981 \xB7 \u8FD8\u8F66\u622A\u6B62\u65F6\u95F4</span>
+        <strong>${escapeHtml(formatCompactDate(t.dropoff.date))} <time>${escapeHtml(t.dropoff.time)}</time> \u524D</strong>
+        <span>${escapeHtml(t.dropoff.timeZoneLabel)}</span>
+        <p>${escapeHtml(t.dropoff.vehicleReturnPoint)}</p>
+        <div class="return-deadline__timer" id="return-deadline-timer"></div>
+        <p class="return-deadline__warning">${escapeHtml(t.dropoff.deadlineWarning)}</p>
+        <small>\u5EFA\u8BAE ${escapeHtml(t.dropoff.recommendedArrivalTime)} \u62B5\u8FBE\u673A\u573A\u533A\u57DF\uFF0C\u9884\u7559\u8FD8\u8F66\u53CA\u503C\u673A\u65F6\u95F4\u3002</small>
+      </div>
+      <div class="rental-countdown" id="rental-countdown">
+        <span>${escapeHtml(n.label)}</span>
+        <strong>${n.complete?`\u8BF7\u7ACB\u5373\u8054\u7CFB ${escapeHtml(t.company)}`:escapeHtml(countdownText(n.target))}</strong>
+        <small>${formatCompactDate(t.dropoff.date)} ${escapeHtml(t.dropoff.time)} \u524D \xB7 ${escapeHtml(t.dropoff.vehicleReturnPoint)}</small>
+      </div>
+      <div class="rental-details">
+        <div class="rental-car">${escapeHtml(t.company)} \xB7 ${escapeHtml(a.example)}</div>
+        <div class="rental-sub">${escapeHtml(a.class)} \xB7 ${t.unlimitedKilometers?"\u65E0\u9650\u91CC\u7A0B":"\u91CC\u7A0B\u6761\u6B3E\u89C1\u8BA2\u5355"}</div>
+        <div class="rental-stops">
+          <div class="rental-stop">
+            <span class="rental-stop__label">PICK UP</span>
+            <div><b>${formatCompactDate(t.pickup.date)} ${escapeHtml(t.pickup.time)}</b><span>${escapeHtml(t.pickup.location)}<br>${escapeHtml(t.pickup.address)}</span></div>
+          </div>
+          <div class="rental-stop">
+            <span class="rental-stop__label">RETURN</span>
+            <div><b>${formatCompactDate(t.dropoff.date)} ${escapeHtml(t.dropoff.time)}</b><span>${escapeHtml(t.dropoff.vehicleReturnPoint)}<br>\u5EFA\u8BAE ${escapeHtml(t.dropoff.recommendedArrivalTime)} \u62B5\u8FBE\u673A\u573A\u533A\u57DF</span></div>
+          </div>
+        </div>
+        <div class="rental-price"><span>\u67DC\u53F0\u652F\u4ED8 \xB7 ${t.rentalPeriodDays} \u5929</span><strong>${escapeHtml(i.currency)} ${Number(i.payAtCounter).toFixed(2)}</strong></div>
+      </div>
+    </article>
+  `;const o=(t.insurance||[]).map(s=>`<li>${escapeHtml(s)}</li>`).join(""),r={checklist:e.rentalChecklist.map(s=>`<li>${escapeHtml(s)}</li>`).join(""),insurance:o,driving:`${(e.drivingNotes||[]).map(s=>`<li>${escapeHtml(s)}</li>`).join("")}${(e.drivingReferenceLinks||[]).map(s=>`<li><a href="${escapeHtml(s.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(s.label)} \u2197</a></li>`).join("")}`},d=$("#drive-notes");d.innerHTML=`
+    <div class="drive-note-tabs" role="group" aria-label="\u81EA\u9A7E\u6CE8\u610F\u4E8B\u9879">
+      <button type="button" aria-expanded="true" aria-controls="drive-note-content" data-drive-note="checklist">\u53D6\u8FD8\u8F66\u68C0\u67E5</button>
+      <button type="button" aria-expanded="false" aria-controls="drive-note-content" data-drive-note="insurance">\u8BA2\u5355\u4FDD\u969C</button>
+      <button type="button" aria-expanded="false" aria-controls="drive-note-content" data-drive-note="driving">\u9A7E\u9A76\u63D0\u9192</button>
+    </div>
+    <div class="drive-note-panel" id="drive-note-content"><ul>${r.checklist}</ul></div>`,d.onclick=s=>{const c=s.target.closest("button[data-drive-note]");if(!c)return;const u=c.getAttribute("aria-expanded")==="true";$$("button[data-drive-note]",d).forEach(l=>l.setAttribute("aria-expanded",String(l===c&&!u)));const f=$(".drive-note-panel",d);f.hidden=u,u||(f.innerHTML=`<ul>${r[c.dataset.driveNote]}</ul>`)}}function updateRentalCountdown(){const e=state.data.groundTransport.rentalCar.dropoff,t=new Date(`${e.date}T${e.time}:00${e.utcOffset}`),n=t.getTime()-Date.now();$("#return-deadline-timer").textContent=n>0?`\u8DDD\u8FD8\u8F66\u622A\u6B62 ${preciseCountdownText(t)}`:"\u9884\u7EA6\u8FD8\u8F66\u65F6\u95F4\u5DF2\u8FC7 \xB7 \u5982\u5C1A\u672A\u8FD8\u8F66\uFF0C\u8BF7\u7ACB\u5373\u8054\u7CFB\u79DF\u8F66\u516C\u53F8",$(".return-deadline").classList.toggle("is-urgent",n<=864e5);const a=$("#rental-countdown");if(!a)return;const i=rentalStatus(state.data.groundTransport.rentalCar);$("span",a).textContent=i.label,$("strong",a).textContent=i.complete?`\u8BF7\u7ACB\u5373\u8054\u7CFB ${state.data.groundTransport.rentalCar.company}`:countdownText(i.target)}function loadTodoState(){state.todos=(state.data.preTrip?.packingItems||[]).map((e,t)=>({id:e.id||`pack-${t}`,text:e.text,completed:!1,group:e.group||""}))}function createRuntimeAdapters(){const e=window.TravelRuntimeStorage;if(!e?.createAdapter)throw new Error("runtime-storage.js is required");const t=state.config.persistence||{mode:"local"},n=new Set(Array.isArray(t.sharedCollections)?t.sharedCollections:["todos","tickets","ledger"]),a=state.data.metadata.tripId,i=[...moduleEnabled("todo")?["todos"]:[],...moduleEnabled("itinerary")?["tickets"]:[]],o=i.filter(c=>t.mode!=="d1"||!n.has(c)),r=i.filter(c=>t.mode==="d1"&&n.has(c)),d=o.length?e.createAdapter({mode:"local",tripId:a,collections:o}):null,s=r.length?e.createAdapter({mode:"d1",tripId:a,apiBase:t.apiBase||"/api/trip",collections:r}):null;state.runtimeAdapters={},o.forEach(c=>{state.runtimeAdapters[c]=d}),r.forEach(c=>{state.runtimeAdapters[c]=s})}async function loadSharedState(){const e=[...new Set(Object.values(state.runtimeAdapters).filter(Boolean))],t=state.runtimeAdapters.todos;let n=!0;if(t?.mode==="local"&&t.storageKey)try{n=localStorage.getItem(t.storageKey)!==null}catch{n=!1}const a=await Promise.all(e.map(async s=>[s,await s.load()])),i=s=>a.find(([c])=>c===state.runtimeAdapters[s])?.[1]||{},o=i("todos"),r=i("tickets");state.todos=Array.isArray(o.todos)?o.todos:[],state.purchasedTickets=new Set((Array.isArray(r.tickets)?r.tickets:[]).filter(s=>s.completed).map(s=>s.id));const d=state.data.preTrip?.todoItems||state.data.preTrip?.packingItems||[];t?.mode==="local"&&!n&&!state.todos.length&&d.length&&(state.todos=d.map((s,c)=>({id:String(s.id||`todo-initial-${c+1}`),text:String(s.text||s.title||"").trim(),completed:!!s.completed,group:s.group||""})).filter(s=>s.text),await Promise.all(state.todos.map(s=>t.applyChange("todos",s,"upsert"))))}async function saveSharedChange(e,t,n="upsert"){const a=state.runtimeAdapters[e];return a?a.applyChange(e,t,n):null}function saveTodoState(){return Promise.all(state.todos.map(e=>saveSharedChange("todos",e)))}function renderTodoList(){const e=state.todos.filter(r=>r.completed).length;$("#todo-progress").textContent=e+" / "+state.todos.length;const t={\u51FA\u95E8\u5FC5\u5907:"\u{1F9F3}",\u8863\u670D:"\u{1F455}",\u6444\u5F71\u8BBE\u5907:"\u{1F4F7}",\u6D17\u6F31\u836F\u54C1:"\u{1F48A}","\u8BC1\u4EF6&\u5361":"\u{1F4CB}",\u7279\u522B\u63D0\u9192:"\u26A0\uFE0F"};function n(r){return r.includes("\u62A4\u7167")?"\u{1F6C2}":r.includes("\u5145\u7535")?"\u{1F50C}":r.includes("\u7535\u8BDD\u5361")?"\u{1F4F1}":r.includes("\u6362\u6C47")||r.includes("\u73B0\u91D1")?"\u{1F4B5}":r.includes("\u6F5C\u6C34")?"\u{1F93F}":r.includes("\u5185\u8863")?"\u{1F459}":r.includes("\u77ED\u8896")?"\u{1F455}":r.includes("\u77ED\u88E4")?"\u{1FA73}":r.includes("\u978B\u5B50")?"\u{1F45F}":r.includes("\u9632\u6652\u670D")?"\u{1F9E5}":r.includes("\u592A\u9633\u5E3D")?"\u{1F9E2}":r.includes("\u53E3\u7F69")?"\u{1F637}":r.includes("\u58A8\u955C")||r.includes("\u773C\u955C")?"\u{1F576}\uFE0F":r.includes("\u96E8\u4F1E")||r.includes("\u96E8\u8863")?"\u2602\uFE0F":r.includes("\u76F8\u673A")?"\u{1F4F8}":r.includes("\u65E0\u4EBA\u673A")?"\u{1F6F8}":r.includes("Action3")?"\u{1F3A5}":r.includes("\u84DD\u7259")?"\u{1F3A7}":r.includes("\u7B14\u8BB0\u672C")?"\u{1F4BB}":r.includes("\u8BFB\u5361")?"\u{1F4BE}":r.includes("\u7259\u5237")||r.includes("\u7259\u818F")?"\u{1FAA5}":r.includes("\u9632\u6652\u971C")?"\u{1F9F4}":r.includes("\u5243\u987B")?"\u{1FA92}":r.includes("\u6025\u6551")?"\u{1FA79}":r.includes("\u6655\u8F66")||r.includes("\u836F\u54C1")||r.includes("\u80A0\u80C3")||r.includes("\u611F\u5192")||r.includes("\u6D88\u708E")||r.includes("\u8FC7\u654F")?"\u{1F48A}":r.includes("Visa")||r.includes("\u94F6\u8054")?"\u{1F4B3}":r.includes("\u6253\u5370\u7B7E\u8BC1")?"\u{1F5A8}\uFE0F":r.includes("\u884C\u7A0B\u5355")?"\u{1F3AB}":r.includes("\u5BA0\u7269")?"\u{1F431}":r.includes("\u5165\u5883")?"\u{1F6E9}\uFE0F":"\u{1F4CC}"}const a={};state.todos.forEach(r=>{const d=r.group||"\u5176\u4ED6";a[d]||(a[d]=[]),a[d].push(r)});const i=state.data.preTrip?.packingGroups||Object.keys(a);let o="";i.forEach(r=>{const d=a[r];if(!d||!d.length)return;const s=t[r]||"\u{1F4CC}";o+='<div class="prep-section"><h3>'+s+" "+escapeHtml(r)+'</h3><div class="prep-grid">',d.forEach(c=>{const u=c.completed;o+='<div class="prep-card'+(u?" is-done":"")+'" data-todo-id="'+escapeHtml(c.id)+'"><span class="prep-icon">'+n(c.text)+'</span><span class="prep-text">'+escapeHtml(c.text)+'</span><input type="checkbox" '+(u?"checked":"")+' aria-label="\u5B8C\u6210\uFF1A'+escapeHtml(c.text)+'"></div>'}),o+="</div></div>"}),Object.keys(a).length||(o='<p class="todo-empty">\u8FD8\u6CA1\u6709\u51C6\u5907\u4E8B\u9879\uFF0C\u6DFB\u52A0\u7B2C\u4E00\u9879\u5427\u3002</p>'),$("#todo-list").innerHTML=o}function renderTravelPrep(){renderTodoList(),$("#todo-form").onsubmit=e=>{e.preventDefault();const t=$("#todo-input"),n=t.value.trim();n&&(state.todos.push({id:`todo-${Date.now()}-${Math.random().toString(36).slice(2,7)}`,text:n,completed:!1}),t.value="",saveSharedChange("todos",state.todos.at(-1)).catch(console.error),renderTodoList())},$("#todo-list").onchange=e=>{const t=e.target.closest("[data-todo-id]");if(!t||!e.target.matches("input[type='checkbox']"))return;const n=state.todos.find(a=>a.id===t.dataset.todoId);n.completed=e.target.checked,saveSharedChange("todos",n).catch(console.error),renderTodoList()},$("#todo-list").onclick=e=>{}}function safeExternalUrl(e){const t=String(e||"").trim();if(!t)return"";try{const n=new URL(t,location.href);return["http:","https:"].includes(n.protocol)?n.href:""}catch{return""}}function localAssetUrl(e){const t=String(e||"").trim();if(!t||t.startsWith("//")||/^[a-z][a-z0-9+.-]*:/i.test(t))return"";try{const n=new URL(t,location.href);return n.origin===location.origin?n.href:""}catch{return""}}let ticketDialogOpener=null;function openTicketDialog(e,t){const n=state.data.ticketPlanning?.items?.find(f=>f.id===e),a=$("#ticket-dialog");if(!n||!a)return;ticketDialogOpener=t||null,$("#ticket-dialog-title").textContent=ticketTitle(n);const i=ticketDocument(n),o=localAssetUrl(i?.url),r=o?"":safeExternalUrl(i?.url),d=safeExternalUrl(n.officialUrl||n.booking?.officialUrl||n.booking?.purchaseUrl),s=o.split(/[?#]/)[0].split(".").at(-1)?.toLocaleLowerCase();let c="";o&&["png","jpg","jpeg","webp","gif","svg"].includes(s)?c=`<img class="ticket-dialog__preview" src="${escapeHtml(o)}" alt="${escapeHtml(ticketTitle(n))}">`:o&&(c=`<iframe class="ticket-dialog__preview" src="${escapeHtml(o)}" title="${escapeHtml(ticketTitle(n))}" sandbox="allow-same-origin" referrerpolicy="no-referrer"></iframe>`);const u=[o?`<a href="${escapeHtml(o)}" target="_blank" rel="noopener noreferrer">\u5728\u65B0\u7A97\u53E3\u6253\u5F00\u7968\u636E \u2197</a>`:"",r?`<a href="${escapeHtml(r)}" target="_blank" rel="noopener noreferrer">${escapeHtml(i?.label||"\u67E5\u770B\u7968\u636E")} \u2197</a>`:"",d?`<a href="${escapeHtml(d)}" target="_blank" rel="noopener noreferrer">\u6253\u5F00\u5B98\u65B9\u9875\u9762 \u2197</a>`:""].filter(Boolean).join("");$("#ticket-dialog-body").innerHTML=`
+    <p class="ticket-dialog__status">${escapeHtml(isTicketPurchased(n)?"\u5DF2\u6807\u8BB0\u8D2D\u7968":ticketRequirement(n))}</p>
+    ${ticketGuidance(n)?`<p class="ticket-dialog__guidance">${escapeHtml(ticketGuidance(n))}</p>`:""}
+    ${c||(u?"":'<p class="ticket-dialog__empty">\u5F53\u524D\u6CA1\u6709\u53EF\u9884\u89C8\u7684\u7968\u636E\u6587\u4EF6\u6216\u5B98\u65B9\u94FE\u63A5\u3002</p>')}
+    ${u?`<div class="ticket-dialog__links">${u}</div>`:""}`,typeof a.showModal=="function"?a.showModal():a.setAttribute("open",""),$("#ticket-dialog-close").focus()}function setupTicketDialog(){const e=$("#ticket-dialog");if(!e)return;const t=()=>{typeof e.close=="function"&&e.open?e.close():e.removeAttribute("open")};$("#ticket-dialog-close").onclick=t,e.addEventListener("click",n=>{n.target===e&&t()}),e.addEventListener("close",()=>{const n=$("#ticket-dialog-body");n.querySelector(".ticket-dialog__preview--pdf")||n.replaceChildren(),ticketDialogOpener?.focus({preventScroll:!0}),ticketDialogOpener=null})}function setupPlaceMap(){const e=$("#place-map"),t=$("#place-map-frame");let n,a="";const i=()=>{e.hidden=!0,t.src="about:blank",document.body.style.overflow=a,n?.focus()};document.addEventListener("click",o=>{const r=o.target.closest("button[data-map-query]");r&&(o.preventDefault(),n=r,$("#place-map-title").textContent=r.dataset.mapLabel,$("#place-map-external").href=safeExternalUrl(r.dataset.mapUrl)||mapsSearch(r.dataset.mapQuery),t.title=`${r.dataset.mapLabel} Google Maps`,t.src=`https://maps.google.com/maps?q=${encodeURIComponent(r.dataset.mapQuery)}&output=embed`,a=document.body.style.overflow,document.body.style.overflow="hidden",e.hidden=!1,$("#place-map-close").focus())}),$("#place-map-close").onclick=i,e.addEventListener("click",o=>{o.target===e&&i()}),e.addEventListener("keydown",o=>{if(o.key==="Escape"&&i(),o.key==="Tab"){const r=$("#place-map-close"),d=$("#place-map-external");o.shiftKey&&document.activeElement===r?(o.preventDefault(),d.focus()):!o.shiftKey&&document.activeElement===d&&(o.preventDefault(),r.focus())}})}function startCountdowns(){moduleEnabled("flights")&&updateFlightCountdowns(),moduleEnabled("driving")&&updateRentalCountdown(),!(!moduleEnabled("flights")&&!moduleEnabled("driving"))&&(state.countdownTimer=window.setInterval(()=>{moduleEnabled("flights")&&updateFlightCountdowns(),moduleEnabled("driving")&&updateRentalCountdown()},1e3))}function preloadDefaultRouteMap(){const e=state.data?.routeMap,t=travelMapSource(e,e?.defaultRegionId);if(!t?.baseImage)return;const n=new Image;n.decoding="async",n.fetchPriority="high",n.src=t.baseImage,state.routeMapPreload=n}async function init(){try{const e=await fetch("trip-data.json",{cache:"no-store"});if(!e.ok)throw new Error(`HTTP ${e.status}`);if(state.data=await e.json(),state.config=normalizeTripConfig(state.data.config),window.TRAVEL_PLAN_CONFIG=state.config,window.TRAVEL_PLAN_DATA=state.data,document.dispatchEvent(new CustomEvent("travel-data-ready",{detail:state.data})),applyModuleConfig(),moduleEnabled("overview")&&preloadDefaultRouteMap(),renderHero(),moduleEnabled("flights")&&renderFlights(),moduleEnabled("overview")&&setupRouteExplorer(),moduleEnabled("itinerary")&&(setupPlaceMap(),setupTicketDialog()),moduleEnabled("todo")||moduleEnabled("itinerary")){createRuntimeAdapters();try{await loadSharedState()}catch(t){console.error(`${state.config.persistence.mode==="d1"?"Shared":"Local"} runtime data could not be loaded`,t),state.todos=[],state.purchasedTickets=new Set}}loadTodoState(),moduleEnabled("itinerary")&&renderTimeline(),moduleEnabled("driving")&&renderRental(),moduleEnabled("todo")&&renderTravelPrep(),moduleEnabled("ledger")&&await window.TravelLedger?.init?.({tripId:state.data.metadata.tripId,config:state.config}),startCountdowns()}catch(e){console.error("Travel data could not be loaded",e),$("#loading-error").hidden=!1}}document.addEventListener("DOMContentLoaded",init);
