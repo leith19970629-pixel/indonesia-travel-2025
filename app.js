@@ -78,7 +78,7 @@ const state={data:null,config:null,runtimeAdapters:{},expandedDay:null,countdown
       <span class="day-dot" aria-hidden="true"></span>
       <button class="day-toggle" type="button" aria-expanded="${a}" aria-controls="day-detail-${e.day}">
         <span>
-          <span class="day-meta">DAY ${String(e.day).padStart(2,"0")} \xB7 ${escapeHtml(formatCompactDate(e.date))}${n?" \xB7 \u4ECA\u5929":""}</span>
+          <span class="day-meta">DAY ${String(e.day).padStart(2,"0")} \xB7 ${escapeHtml(formatCompactDate(e.date))}${n?" \xB7 \u4ECA\u5929":""}${e.tour?` \xB7 <span class="day-tour-badge">\u{1F690} ${escapeHtml(e.tour)}</span>`:""}</span>
           <span class="day-title">${escapeHtml(e.title)}</span>
           <span class="day-locations">${escapeHtml(e.locations.join(" \u2192 "))}</span>
           ${c}
