@@ -1,11 +1,13 @@
-// Collapsible legend for MapLibre — runs after map renders
+// Collapsible legend for MapLibre — poll-based, runs after DOM ready
 (function() {
-  var done = false;
-  var obs = new MutationObserver(function() {
-    if (done) return;
+  var tries = 0;
+
+  function setup() {
     var leg = document.getElementById('maplibre-legend');
-    if (!leg || !leg.children.length) return;
-    done = true;
+    if (!leg || !leg.children.length) {
+      if (++tries < 40) setTimeout(setup, 500);
+      return;
+    }
 
     var isMobile = window.matchMedia('(max-width: 699px)').matches;
     var body = document.createElement('div');
@@ -28,7 +30,7 @@
       btn.textContent = c ? '📋 图例' : '✕';
       btn.setAttribute('aria-label', c ? '展开图例' : '收起图例');
     };
-  });
+  }
 
-  obs.observe(document.body, { childList: true, subtree: true });
+  setTimeout(setup, 1000);
 })();
