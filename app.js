@@ -67,9 +67,8 @@ const state={data:null,config:null,runtimeAdapters:{},expandedDay:null,countdown
       <button type="button" class="schedule-map-link" data-map-query="${escapeHtml(v.query)}" data-map-url="${escapeHtml(v.url||"")}" data-map-label="${escapeHtml(v.label)}" aria-haspopup="dialog" aria-controls="place-map" aria-label="\u67E5\u770B ${escapeHtml(v.label)} \u7684\u5730\u56FE">\u{1F4CD} ${escapeHtml(v.label)}</button>
     `).join(""),y={flight:"\u2708\uFE0F",transfer:"\u{1F697}",drive:"\u{1F697}","check-in":"\u{1F3E8}",attraction:"\u{1F3DB}\uFE0F",boat:"\u26F4\uFE0F",hike:"\u{1F97E}",rest:"\u{1F4A4}",note:"\u{1F4DD}"},b={flight:"\u822A\u7A0B",transfer:"\u4EA4\u901A",drive:"\u81EA\u9A7E","check-in":"\u5165\u4F4F",attraction:"\u666F\u70B9",boat:"\u8239\u7A0B",hike:"\u5F92\u6B65",rest:"\u4F11\u6574",note:"\u5907\u6CE8"},k=u.type?`<span class="schedule-type-tag type-${escapeHtml(u.type)}">${y[u.type]||""} ${b[u.type]||""}</span>`:"",_=(o.get(u.id)||[]).map(inlineTicketMarkup).join("");return`
       <li class="schedule-item">
-        <span class="schedule-time">${escapeHtml(u.time)}</span>
         <div class="schedule-content">
-          <div class="schedule-text">${k}${escapeHtml(u.text)}</div>
+          <div class="schedule-text"><span class="schedule-time">${escapeHtml(u.time)}</span>${k}${escapeHtml(u.text)}</div>
           ${_}
           ${m?`<div class="schedule-map-links">${m}</div>`:""}
         </div>
