@@ -1,15 +1,12 @@
-// Collapsible legend for MapLibre — poll-based, runs after DOM ready
+// Collapsible legend for MapLibre.
+// The map rebuilds #maplibre-legend via innerHTML on every region switch,
+// so we observe its childList and re-inject the toggle whenever it's wiped.
 (function() {
-  var tries = 0;
+  var isMobile = window.matchMedia('(max-width: 699px)').matches;
 
-  function setup() {
-    var leg = document.getElementById('maplibre-legend');
-    if (!leg || !leg.children.length) {
-      if (++tries < 40) setTimeout(setup, 500);
-      return;
-    }
+  function wrap(leg) {
+    if (leg.querySelector('.maplibre-legend__toggle')) return;
 
-    var isMobile = window.matchMedia('(max-width: 699px)').matches;
     var body = document.createElement('div');
     body.className = 'maplibre-legend__body';
     while (leg.firstChild) body.appendChild(leg.firstChild);
@@ -22,9 +19,10 @@
     leg.appendChild(btn);
     leg.appendChild(body);
 
-    if (isMobile) leg.classList.add('is-collapsed');
+    if (isMobile && !leg.dataset.userToggled) leg.classList.add('is-collapsed');
 
     btn.onclick = function() {
+      leg.dataset.userToggled = '1';
       leg.classList.toggle('is-collapsed');
       var c = leg.classList.contains('is-collapsed');
       btn.textContent = c ? '📋 图例' : '✕';
@@ -32,5 +30,28 @@
     };
   }
 
-  setTimeout(setup, 1000);
+  var observedLeg = null;
+  var obs = new MutationObserver(function() {
+    var leg = document.getElementById('maplibre-legend');
+    if (!leg) return;
+    if (leg !== observedLeg) {
+      observedLeg = leg;
+    }
+    wrap(leg);
+  });
+
+  // Poll until legend exists, then observe it for rebuilds
+  var tries = 0;
+  (function wait() {
+    var leg = document.getElementById('maplibre-legend');
+    if (leg) {
+      wrap(leg);
+      obs.observe(leg, { childList: true });
+      // Also observe the map container so a freshly re-created legend gets caught
+      var host = document.getElementById('maplibre-travel') || document.body;
+      obs.observe(host, { childList: true });
+      return;
+    }
+    if (++tries < 60) setTimeout(wait, 500);
+  })();
 })();
