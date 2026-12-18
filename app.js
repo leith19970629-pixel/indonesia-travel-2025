@@ -1,1239 +1,137 @@
-const state = {
-  data: null,
-  config: null,
-  runtimeAdapters: {},
-  expandedDay: null,
-  countdownTimer: null,
-  purchasedTickets: new Set(),
-  todos: []
-};
-
-const MODULE_NAMES = Object.freeze(["flights", "overview", "itinerary", "todo", "driving", "ledger"]);
-const SHARED_COLLECTIONS = Object.freeze(["todos", "tickets", "ledger"]);
-
-function normalizeTripConfig(raw = {}) {
-  if (!raw || typeof raw !== "object" || raw.schemaVersion !== "1.0.0") throw new Error("trip-data.json config.schemaVersion must be 1.0.0");
-  if (!raw.modules || typeof raw.modules !== "object") throw new Error("trip-data.json config must contain confirmed module switches");
-  const modules = Object.fromEntries(MODULE_NAMES.map((name) => {
-    if (typeof raw.modules[name] !== "boolean") throw new Error(`trip-data.json config.modules.${name} must be boolean`);
-    return [name, raw.modules[name]];
-  }));
-  const mode = raw?.persistence?.mode;
-  if (mode !== "local" && mode !== "d1") throw new Error("trip-data.json config.persistence.mode must be local or d1");
-  const sharedCollections = mode === "d1" ? [...new Set(raw.persistence.sharedCollections || [])] : [];
-  if (mode === "d1" && (!sharedCollections.length || sharedCollections.some((name) => !SHARED_COLLECTIONS.includes(name)))) {
-    throw new Error("D1 mode requires an explicit sharedCollections allowlist");
-  }
-  const apiBase = raw.persistence.apiBase || "/api/trip";
-  if (mode === "d1" && (!/^\/(?!\/)/.test(apiBase) || apiBase.includes("\\") || /[?#]/.test(apiBase))) {
-    throw new Error("D1 apiBase must be a same-origin path");
-  }
-  return {
-    ...raw,
-    modules,
-    persistence: {
-      ...(raw.persistence || {}),
-      mode,
-      ...(mode === "d1" ? { apiBase, sharedCollections } : {})
-    }
-  };
-}
-
-function moduleEnabled(name) {
-  return Boolean(state.config && state.config.modules?.[name] === true);
-}
-
-function applyModuleConfig() {
-  document.querySelectorAll("[data-module]").forEach((element) => {
-    element.hidden = !moduleEnabled(element.dataset.module);
-  });
-  const visibleTravelLinks = [...document.querySelectorAll(".travel-navigation-menu [data-module]")].filter((link) => !link.hidden);
-  const travelNavigation = $("#travel-navigation");
-  if (travelNavigation) travelNavigation.hidden = visibleTravelLinks.length === 0;
-  document.documentElement.dataset.persistence = state.config.persistence.mode;
-
-  const hashModules = {
-    "#flights": "flights", "#route": "overview", "#itinerary": "itinerary",
-    "#drive": "driving", "#prep": "todo", "#ledger": "ledger", "#ledger-stats": "ledger"
-  };
-  const requestedModule = hashModules[location.hash];
-  if (requestedModule && !moduleEnabled(requestedModule)) {
-    const firstVisible = visibleTravelLinks[0]?.getAttribute("href") || "#top";
-    history.replaceState({ view: "travel" }, "", firstVisible);
-  }
-  window.dispatchEvent(new CustomEvent("travel-config:ready", { detail: { config: state.config } }));
-}
-
-const $ = (selector, root = document) => root.querySelector(selector);
-const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
-const escapeHtml = (value = "") => String(value).replace(/[&<>'"]/g, (character) => ({
-  "&": "&amp;",
-  "<": "&lt;",
-  ">": "&gt;",
-  "'": "&#39;",
-  '"': "&quot;"
-})[character]);
-
-const airportCity = (airport) => airport.city || airport.airportCode;
-
-function localDateTime(date, time, _airportCode, utcOffset = "") {
-  return new Date(`${date}T${time}:00${utcOffset || "+00:00"}`);
-}
-
-function countdownParts(target, now = new Date()) {
-  const difference = target.getTime() - now.getTime();
-  if (difference <= 0) return { difference, days: 0, hours: 0, minutes: 0 };
-  const totalMinutes = Math.floor(difference / 60000);
-  return {
-    difference,
-    days: Math.floor(totalMinutes / 1440),
-    hours: Math.floor((totalMinutes % 1440) / 60),
-    minutes: totalMinutes % 60
-  };
-}
-
-function countdownText(target, completionText = "已出发") {
-  const value = countdownParts(target);
-  if (value.difference <= 0) return completionText;
-  if (value.days > 0) return `${value.days}天 ${String(value.hours).padStart(2, "0")}小时`;
-  if (value.hours > 0) return `${value.hours}小时 ${String(value.minutes).padStart(2, "0")}分`;
-  return `${Math.max(1, value.minutes)}分钟`;
-}
-
-function preciseCountdownText(target, completionText = "已出发") {
-  const difference = target.getTime() - Date.now();
-  if (difference <= 0) return completionText;
-  const totalSeconds = Math.floor(difference / 1000);
-  const days = Math.floor(totalSeconds / 86400);
-  const hours = Math.floor((totalSeconds % 86400) / 3600);
-  const minutes = Math.floor((totalSeconds % 3600) / 60);
-  const seconds = totalSeconds % 60;
-  const clock = [hours, minutes, seconds].map((value) => String(value).padStart(2, "0")).join(":");
-  return days > 0 ? `${days}天 ${clock}` : clock;
-}
-
-function formatDate(dateString, includeYear = false) {
-  const date = new Date(`${dateString}T12:00:00`);
-  const options = includeYear
-    ? { year: "numeric", month: "long", day: "numeric" }
-    : { month: "long", day: "numeric" };
-  return new Intl.DateTimeFormat("zh-CN", options).format(date);
-}
-
-function formatCompactDate(dateString) {
-  const [, month, day] = dateString.split("-");
-  return `${Number(month)}月${Number(day)}日`;
-}
-
-function todayForTrip() {
-  const timeZone = state.data?.metadata?.timeZone || Intl.DateTimeFormat().resolvedOptions().timeZone;
-  try {
-    return new Intl.DateTimeFormat("en-CA", {
-      timeZone,
-      year: "numeric",
-      month: "2-digit",
-      day: "2-digit"
-    }).format(new Date());
-  } catch {
-    return new Intl.DateTimeFormat("en-CA", { year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
-  }
-}
-
-function mapsSearch(query) {
-  return `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(query)}`;
-}
-
-function heroDestinationFor(trip) {
-  const destinations = (trip.countries || []).filter((country) => (trip.primaryDestinationCountries || []).includes(country.code));
-  const isDomestic = destinations.length > 0 && destinations.every((country) => country.code === "CN");
-  const customTitle = String(trip.heroTitle || "").trim();
-  if (customTitle) {
-    return { title: customTitle, eyebrow: String(trip.heroEyebrow || "").trim(), destinations, isDomestic };
-  }
-  if (isDomestic) {
-    const destination = String(trip.primaryDestinationName || trip.primaryDestinationCity || trip.citiesAndAreas?.[0] || "目的地待补充").trim();
-    return {
-      title: destination,
-      eyebrow: String(trip.primaryDestinationNameEn || trip.primaryDestinationCityEn || "DOMESTIC JOURNEY").trim(),
-      destinations,
-      isDomestic
-    };
-  }
-  return {
-    title: destinations.map((country) => country.nameZh || country.name).join(" × ") || "目的地待补充",
-    eyebrow: destinations.map((country) => country.nameEn || country.name).filter(Boolean).join(" × "),
-    destinations,
-    isDomestic
-  };
-}
-
-function renderHero() {
-  const { trip } = state.data;
-  if (trip.status === "uninitialized") {
-    document.title = state.data.metadata.title;
-    $("#trip-title").textContent = "旅行计划待生成";
-    $("#trip-eyebrow").textContent = "READY FOR YOUR JOURNEY";
-    $("#wordmark").innerHTML = "TRIP <span>· READY</span>";
-    $("#footer-mark").textContent = "TRIP · READY";
-    $("#route-day-count").textContent = "0 DAYS";
-    $("#trip-date").textContent = "等待旅行资料";
-    return;
-  }
-  const hero = heroDestinationFor(trip);
-  const { destinations } = hero;
-  const shortMark = destinations.map((country) => country.code).join(" / ");
-  const year = trip.startDate.slice(0, 4);
-  document.title = state.data.metadata.title;
-  $("#trip-title").textContent = hero.title;
-  $("#trip-eyebrow").textContent = hero.eyebrow;
-  $("#wordmark").innerHTML = `${escapeHtml(shortMark)} <span>· ${escapeHtml(year)}</span>`;
-  $("#footer-mark").textContent = `${shortMark} · ${year}`;
-  $("#route-day-count").textContent = `${trip.dayCount} DAYS`;
-  $("#trip-date").textContent = `${formatCompactDate(trip.startDate)} — ${formatCompactDate(trip.endDate)} · ${trip.dayCount}天`;
-}
-
-function journeyFlights(journeyId) {
-  return state.data.flights
-    .filter((flight) => flight.journeyId === journeyId)
-    .sort((first, second) => first.sequence - second.sequence);
-}
-
-function journeyStatusAndTarget(flights) {
-  const now = new Date();
-  for (const flight of flights) {
-    const departure = localDateTime(flight.departure.date, flight.departure.time, flight.departure.airportCode, flight.departure.utcOffset);
-    const arrival = localDateTime(flight.arrival.date, flight.arrival.time, flight.arrival.airportCode, flight.arrival.utcOffset);
-    if (now < departure) return { target: departure, label: flight === flights[0] ? "距离起飞还剩" : "距离下一程起飞还剩", complete: false };
-    if (now < arrival) return { target: arrival, label: "飞行中 · 距抵达", complete: false };
-  }
-  return { target: null, label: "已抵达", complete: true };
-}
-
-function relativeFlightDate(date, journeyStartDate) {
-  if (date === journeyStartDate) return formatCompactDate(date);
-  const difference = Math.round((new Date(`${date}T12:00:00`) - new Date(`${journeyStartDate}T12:00:00`)) / 86400000);
-  return difference === 1 ? "次日" : formatCompactDate(date);
-}
-
-function flightStopMarkup(stop, position, journeyStartDate) {
-  let timing;
-  if (position === 0) {
-    timing = `<span>${escapeHtml(relativeFlightDate(stop.departure.date, journeyStartDate))}</span><b>${escapeHtml(stop.departure.time)} 出发</b>`;
-  } else if (position === stop.totalStops - 1) {
-    timing = `<span>${escapeHtml(relativeFlightDate(stop.arrival.date, journeyStartDate))}</span><b>${escapeHtml(stop.arrival.time)} 抵达</b>`;
-  } else {
-    const nextFlight = stop.nextFlight;
-    const connection = nextFlight.connectionFromPrevious || {};
-    const duration = connection.calculatedFromSchedule || connection.durationUsingTicketTimes || connection.plannedDurationText || "中转";
-    timing = `
-      <span>${escapeHtml(stop.arrival.time)} 抵达</span>
-      <em>${escapeHtml(duration)}</em>
-      <b>${escapeHtml(relativeFlightDate(nextFlight.departure.date, journeyStartDate))} ${escapeHtml(nextFlight.departure.time)}</b>
-      <span>起飞</span>
-    `;
-  }
-  return `
-    <div class="flight-stop${position > 0 && position < stop.totalStops - 1 ? " is-transfer" : ""}">
-      <span class="flight-stop__code">${escapeHtml(stop.airport.airportCode)}</span>
-      <span class="flight-stop__city">${escapeHtml(airportCity(stop.airport))}</span>
+const state={data:null,config:null,runtimeAdapters:{},expandedDay:null,countdownTimer:null,purchasedTickets:new Set,todos:[]},MODULE_NAMES=Object.freeze(["flights","overview","itinerary","todo","driving","ledger"]),SHARED_COLLECTIONS=Object.freeze(["todos","tickets","ledger"]);function normalizeTripConfig(e={}){if(!e||typeof e!="object"||e.schemaVersion!=="1.0.0")throw new Error("trip-data.json config.schemaVersion must be 1.0.0");if(!e.modules||typeof e.modules!="object")throw new Error("trip-data.json config must contain confirmed module switches");const t=Object.fromEntries(MODULE_NAMES.map(s=>{if(typeof e.modules[s]!="boolean")throw new Error(`trip-data.json config.modules.${s} must be boolean`);return[s,e.modules[s]]})),a=e?.persistence?.mode;if(a!=="local"&&a!=="d1")throw new Error("trip-data.json config.persistence.mode must be local or d1");const r=a==="d1"?[...new Set(e.persistence.sharedCollections||[])]:[];if(a==="d1"&&(!r.length||r.some(s=>!SHARED_COLLECTIONS.includes(s))))throw new Error("D1 mode requires an explicit sharedCollections allowlist");const i=e.persistence.apiBase||"/api/trip";if(a==="d1"&&(!/^\/(?!\/)/.test(i)||i.includes("\\")||/[?#]/.test(i)))throw new Error("D1 apiBase must be a same-origin path");return{...e,modules:t,persistence:{...e.persistence||{},mode:a,...a==="d1"?{apiBase:i,sharedCollections:r}:{}}}}function moduleEnabled(e){return!!(state.config&&state.config.modules?.[e]===!0)}function applyModuleConfig(){document.querySelectorAll("[data-module]").forEach(i=>{i.hidden=!moduleEnabled(i.dataset.module)});const e=[...document.querySelectorAll(".travel-navigation-menu [data-module]")].filter(i=>!i.hidden),t=$("#travel-navigation");t&&(t.hidden=e.length===0),document.documentElement.dataset.persistence=state.config.persistence.mode;const r={"#flights":"flights","#route":"overview","#itinerary":"itinerary","#drive":"driving","#prep":"todo","#ledger":"ledger","#ledger-stats":"ledger"}[location.hash];if(r&&!moduleEnabled(r)){const i=e[0]?.getAttribute("href")||"#top";history.replaceState({view:"travel"},"",i)}window.dispatchEvent(new CustomEvent("travel-config:ready",{detail:{config:state.config}}))}const $=(e,t=document)=>t.querySelector(e),$$=(e,t=document)=>[...t.querySelectorAll(e)],escapeHtml=(e="")=>String(e).replace(/[&<>'"]/g,t=>({"&":"&amp;","<":"&lt;",">":"&gt;","'":"&#39;",'"':"&quot;"})[t]),airportCity=e=>e.city||e.airportCode;function localDateTime(e,t,a,r=""){return new Date(`${e}T${t}:00${r||"+00:00"}`)}function countdownParts(e,t=new Date){const a=e.getTime()-t.getTime();if(a<=0)return{difference:a,days:0,hours:0,minutes:0};const r=Math.floor(a/6e4);return{difference:a,days:Math.floor(r/1440),hours:Math.floor(r%1440/60),minutes:r%60}}function countdownText(e,t="\u5DF2\u51FA\u53D1"){const a=countdownParts(e);return a.difference<=0?t:a.days>0?`${a.days}\u5929 ${String(a.hours).padStart(2,"0")}\u5C0F\u65F6`:a.hours>0?`${a.hours}\u5C0F\u65F6 ${String(a.minutes).padStart(2,"0")}\u5206`:`${Math.max(1,a.minutes)}\u5206\u949F`}function preciseCountdownText(e,t="\u5DF2\u51FA\u53D1"){const a=e.getTime()-Date.now();if(a<=0)return t;const r=Math.floor(a/1e3),i=Math.floor(r/86400),s=Math.floor(r%86400/3600),o=Math.floor(r%3600/60),c=r%60,n=[s,o,c].map(d=>String(d).padStart(2,"0")).join(":");return i>0?`${i}\u5929 ${n}`:n}function formatDate(e,t=!1){const a=new Date(`${e}T12:00:00`),r=t?{year:"numeric",month:"long",day:"numeric"}:{month:"long",day:"numeric"};return new Intl.DateTimeFormat("zh-CN",r).format(a)}function formatCompactDate(e){const[,t,a]=e.split("-");return`${Number(t)}\u6708${Number(a)}\u65E5`}function todayForTrip(){const e=state.data?.metadata?.timeZone||Intl.DateTimeFormat().resolvedOptions().timeZone;try{return new Intl.DateTimeFormat("en-CA",{timeZone:e,year:"numeric",month:"2-digit",day:"2-digit"}).format(new Date)}catch{return new Intl.DateTimeFormat("en-CA",{year:"numeric",month:"2-digit",day:"2-digit"}).format(new Date)}}function mapsSearch(e){return`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(e)}`}function heroDestinationFor(e){const t=(e.countries||[]).filter(i=>(e.primaryDestinationCountries||[]).includes(i.code)),a=t.length>0&&t.every(i=>i.code==="CN"),r=String(e.heroTitle||"").trim();return r?{title:r,eyebrow:String(e.heroEyebrow||"").trim(),destinations:t,isDomestic:a}:a?{title:String(e.primaryDestinationName||e.primaryDestinationCity||e.citiesAndAreas?.[0]||"\u76EE\u7684\u5730\u5F85\u8865\u5145").trim(),eyebrow:String(e.primaryDestinationNameEn||e.primaryDestinationCityEn||"DOMESTIC JOURNEY").trim(),destinations:t,isDomestic:a}:{title:t.map(i=>i.nameZh||i.name).join(" \xD7 ")||"\u76EE\u7684\u5730\u5F85\u8865\u5145",eyebrow:t.map(i=>i.nameEn||i.name).filter(Boolean).join(" \xD7 "),destinations:t,isDomestic:a}}function renderHero(){const{trip:e}=state.data;if(e.status==="uninitialized"){document.title=state.data.metadata.title,$("#trip-title").textContent="\u65C5\u884C\u8BA1\u5212\u5F85\u751F\u6210",$("#trip-eyebrow").textContent="READY FOR YOUR JOURNEY",$("#wordmark").innerHTML="TRIP <span>\xB7 READY</span>",$("#footer-mark").textContent="TRIP \xB7 READY",$("#route-day-count").textContent="0 DAYS",$("#trip-date").textContent="\u7B49\u5F85\u65C5\u884C\u8D44\u6599";return}const t=heroDestinationFor(e),{destinations:a}=t,r=a.map(s=>s.code).join(" / "),i=e.startDate.slice(0,4);document.title=state.data.metadata.title,$("#trip-title").textContent=t.title,$("#trip-eyebrow").textContent=t.eyebrow,$("#wordmark").innerHTML=`${escapeHtml(r)} <span>\xB7 ${escapeHtml(i)}</span>`,$("#footer-mark").textContent=`${r} \xB7 ${i}`,$("#route-day-count").textContent=`${e.dayCount} DAYS`,$("#trip-date").textContent=`${formatCompactDate(e.startDate)} \u2014 ${formatCompactDate(e.endDate)} \xB7 ${e.dayCount}\u5929`}function journeyFlights(e){return state.data.flights.filter(t=>t.journeyId===e).sort((t,a)=>t.sequence-a.sequence)}function journeyStatusAndTarget(e){const t=new Date;for(const a of e){const r=localDateTime(a.departure.date,a.departure.time,a.departure.airportCode,a.departure.utcOffset),i=localDateTime(a.arrival.date,a.arrival.time,a.arrival.airportCode,a.arrival.utcOffset);if(t<r)return{target:r,label:a===e[0]?"\u8DDD\u79BB\u8D77\u98DE\u8FD8\u5269":"\u8DDD\u79BB\u4E0B\u4E00\u7A0B\u8D77\u98DE\u8FD8\u5269",complete:!1};if(t<i)return{target:i,label:"\u98DE\u884C\u4E2D \xB7 \u8DDD\u62B5\u8FBE",complete:!1}}return{target:null,label:"\u5DF2\u62B5\u8FBE",complete:!0}}function relativeFlightDate(e,t){return e===t?formatCompactDate(e):Math.round((new Date(`${e}T12:00:00`)-new Date(`${t}T12:00:00`))/864e5)===1?"\u6B21\u65E5":formatCompactDate(e)}function flightStopMarkup(e,t,a){let r;if(t===0)r=`<span>${escapeHtml(relativeFlightDate(e.departure.date,a))}</span><b>${escapeHtml(e.departure.time)} \u51FA\u53D1</b>`;else if(t===e.totalStops-1)r=`<span>${escapeHtml(relativeFlightDate(e.arrival.date,a))}</span><b>${escapeHtml(e.arrival.time)} \u62B5\u8FBE</b>`;else{const i=e.nextFlight,s=i.connectionFromPrevious||{},o=s.calculatedFromSchedule||s.durationUsingTicketTimes||s.plannedDurationText||"\u4E2D\u8F6C";r=`
+      <span>${escapeHtml(e.arrival.time)} \u62B5\u8FBE</span>
+      <em>${escapeHtml(o)}</em>
+      <b>${escapeHtml(relativeFlightDate(i.departure.date,a))} ${escapeHtml(i.departure.time)}</b>
+      <span>\u8D77\u98DE</span>
+    `}return`
+    <div class="flight-stop${t>0&&t<e.totalStops-1?" is-transfer":""}">
+      <span class="flight-stop__code">${escapeHtml(e.airport.airportCode)}</span>
+      <span class="flight-stop__city">${escapeHtml(airportCity(e.airport))}</span>
       <span class="flight-stop__dot" aria-hidden="true"></span>
-      <div class="flight-stop__timing">${timing}</div>
+      <div class="flight-stop__timing">${r}</div>
     </div>
-  `;
-}
-
-function flightMissingFieldLabel(field) {
-  return ({
-    carrierId: "航空公司",
-    flightNumber: "航班号",
-    departure: "起飞信息",
-    arrival: "抵达信息",
-    departurePlace: "出发机场",
-    arrivalPlace: "抵达机场",
-    departureTime: "起飞时间",
-    arrivalTime: "抵达时间",
-    timeZone: "当地时区"
-  })[field] || String(field || "待补充信息");
-}
-
-function flightPlaceholderCard(journey, index) {
-  const missingFields = [...new Set(journey.missingFields || [])].map(flightMissingFieldLabel);
-  return `
-    <article class="flight-card flight-card--placeholder" data-journey="${escapeHtml(journey.id)}">
+  `}function flightMissingFieldLabel(e){return{carrierId:"\u822A\u7A7A\u516C\u53F8",flightNumber:"\u822A\u73ED\u53F7",departure:"\u8D77\u98DE\u4FE1\u606F",arrival:"\u62B5\u8FBE\u4FE1\u606F",departurePlace:"\u51FA\u53D1\u673A\u573A",arrivalPlace:"\u62B5\u8FBE\u673A\u573A",departureTime:"\u8D77\u98DE\u65F6\u95F4",arrivalTime:"\u62B5\u8FBE\u65F6\u95F4",timeZone:"\u5F53\u5730\u65F6\u533A"}[e]||String(e||"\u5F85\u8865\u5145\u4FE1\u606F")}function flightPlaceholderCard(e,t){const a=[...new Set(e.missingFields||[])].map(flightMissingFieldLabel);return`
+    <article class="flight-card flight-card--placeholder" data-journey="${escapeHtml(e.id)}">
       <div class="flight-card__top">
-        <span>FLIGHT ${String(index + 1).padStart(2, "0")} / ${String(state.data.flightJourneys.length).padStart(2, "0")}</span>
+        <span>FLIGHT ${String(t+1).padStart(2,"0")} / ${String(state.data.flightJourneys.length).padStart(2,"0")}</span>
       </div>
       <div class="flight-placeholder">
-        <span class="flight-placeholder__eyebrow">资料待补充</span>
-        <h3>${escapeHtml(journey.title || "航班信息待补充")}</h3>
-        <p>已按第二轮确认继续生成标准预览；系统没有猜测或伪造缺失的航班事实。</p>
-        ${missingFields.length ? `<ul>${missingFields.map((field) => `<li>${escapeHtml(field)}</li>`).join("")}</ul>` : ""}
+        <span class="flight-placeholder__eyebrow">\u8D44\u6599\u5F85\u8865\u5145</span>
+        <h3>${escapeHtml(e.title||"\u822A\u73ED\u4FE1\u606F\u5F85\u8865\u5145")}</h3>
+        <p>\u5DF2\u6309\u7B2C\u4E8C\u8F6E\u786E\u8BA4\u7EE7\u7EED\u751F\u6210\u6807\u51C6\u9884\u89C8\uFF1B\u7CFB\u7EDF\u6CA1\u6709\u731C\u6D4B\u6216\u4F2A\u9020\u7F3A\u5931\u7684\u822A\u73ED\u4E8B\u5B9E\u3002</p>
+        ${a.length?`<ul>${a.map(r=>`<li>${escapeHtml(r)}</li>`).join("")}</ul>`:""}
       </div>
       <div class="flight-card__countdown-row">
-        <div class="flight-countdown" data-countdown-journey="${escapeHtml(journey.id)}" data-placeholder="true">
-          <span>当前状态</span>
-          <strong>待补充</strong>
+        <div class="flight-countdown" data-countdown-journey="${escapeHtml(e.id)}" data-placeholder="true">
+          <span>\u5F53\u524D\u72B6\u6001</span>
+          <strong>\u5F85\u8865\u5145</strong>
         </div>
       </div>
     </article>
-  `;
-}
-
-function flightDurationText(flight) {
-  const dep = localDateTime(flight.departure.date, flight.departure.time, flight.departure.airportCode, flight.departure.utcOffset);
-  const arr = localDateTime(flight.arrival.date, flight.arrival.time, flight.arrival.airportCode, flight.arrival.utcOffset);
-  const mins = Math.round((arr.getTime() - dep.getTime()) / 60000);
-  if (!Number.isFinite(mins) || mins <= 0) return "";
-  const h = Math.floor(mins / 60);
-  const m = mins % 60;
-  return h ? (m ? `${h}小时${m}分钟` : `${h}小时`) : `${m}分钟`;
-}
-
-function flightCard(journey, index) {
-  const flights = journeyFlights(journey.id);
-  if (journey.placeholder || journey.status === "missing" || journey.status === "pending" || !flights.length || flights.some((flight) => flight.placeholder)) {
-    return flightPlaceholderCard(journey, index);
-  }
-  const first = flights[0];
-  const last = flights[flights.length - 1];
-  const status = journeyStatusAndTarget(flights);
-  const countdown = status.complete ? "已完成" : preciseCountdownText(status.target, "即将出发");
-  const stops = [
-    { airport: first.departure, departure: first.departure },
-    ...flights.map((flight, flightIndex) => ({
-      airport: flight.arrival,
-      arrival: flight.arrival,
-      nextFlight: flights[flightIndex + 1]
-    }))
-  ];
-  const routeItems = [];
-  stops.forEach((stop, stopIndex) => {
-    routeItems.push(flightStopMarkup({ ...stop, totalStops: stops.length }, stopIndex, first.departure.date));
-    if (stopIndex < flights.length) {
-      const flight = flights[stopIndex];
-      const duration = flightDurationText(flight);
-      routeItems.push(`
+  `}function flightDurationText(e){const t=localDateTime(e.departure.date,e.departure.time,e.departure.airportCode,e.departure.utcOffset),a=localDateTime(e.arrival.date,e.arrival.time,e.arrival.airportCode,e.arrival.utcOffset),r=Math.round((a.getTime()-t.getTime())/6e4);if(!Number.isFinite(r)||r<=0)return"";const i=Math.floor(r/60),s=r%60;return i?s?`${i}\u5C0F\u65F6${s}\u5206\u949F`:`${i}\u5C0F\u65F6`:`${s}\u5206\u949F`}function flightCard(e,t){const a=journeyFlights(e.id);if(e.placeholder||e.status==="missing"||e.status==="pending"||!a.length||a.some(d=>d.placeholder))return flightPlaceholderCard(e,t);const r=a[0],i=a[a.length-1],s=journeyStatusAndTarget(a),o=s.complete?"\u5DF2\u5B8C\u6210":preciseCountdownText(s.target,"\u5373\u5C06\u51FA\u53D1"),c=[{airport:r.departure,departure:r.departure},...a.map((d,f)=>({airport:d.arrival,arrival:d.arrival,nextFlight:a[f+1]}))],n=[];return c.forEach((d,f)=>{if(n.push(flightStopMarkup({...d,totalStops:c.length},f,r.departure.date)),f<a.length){const p=a[f],l=flightDurationText(p);n.push(`
         <div class="flight-segment">
-          <span>${escapeHtml(flight.flightNumber)}</span>
-          <em>${escapeHtml(duration)}</em>
-          <i aria-hidden="true">→</i>
+          <span>${escapeHtml(p.flightNumber)}</span>
+          <em>${escapeHtml(l)}</em>
+          <i aria-hidden="true">\u2192</i>
         </div>
-      `);
-    }
-  });
-  return `
-    <article class="flight-card" data-journey="${escapeHtml(journey.id)}">
-      <button type="button" class="flight-seat-btn" data-seat-guide="${escapeHtml(flights[0].id)}" aria-haspopup="dialog" aria-controls="seat-guide-dialog">💺 选座</button>
+      `)}}),`
+    <article class="flight-card" data-journey="${escapeHtml(e.id)}">
+      <button type="button" class="flight-seat-btn" data-seat-guide="${escapeHtml(a[0].id)}" aria-haspopup="dialog" aria-controls="seat-guide-dialog">\u{1F4BA} \u9009\u5EA7</button>
       <div class="flight-card__top">
-        <span>FLIGHT ${String(index + 1).padStart(2, "0")} / ${String(state.data.flightJourneys.length).padStart(2, "0")}</span>
+        <span>FLIGHT ${String(t+1).padStart(2,"0")} / ${String(state.data.flightJourneys.length).padStart(2,"0")}</span>
       </div>
-      <div class="flight-card__airlines">${escapeHtml([...new Set(flights.map((flight) => flight.airline.nameZh || flight.airline.name))].join(" · "))}</div>
-      <div class="flight-flow" style="--route-columns: ${stops.map((_, stopIndex) => stopIndex < stops.length - 1 ? "minmax(0,1fr) minmax(34px,.5fr)" : "minmax(0,1fr)").join(" ")}">
-        ${routeItems.join("")}
+      <div class="flight-card__airlines">${escapeHtml([...new Set(a.map(d=>d.airline.nameZh||d.airline.name))].join(" \xB7 "))}</div>
+      <div class="flight-flow" style="--route-columns: ${c.map((d,f)=>f<c.length-1?"minmax(0,1fr) minmax(34px,.5fr)":"minmax(0,1fr)").join(" ")}">
+        ${n.join("")}
       </div>
       <div class="flight-card__countdown-row">
-        <div class="flight-countdown" data-countdown-journey="${escapeHtml(journey.id)}">
-          <span>${escapeHtml(status.label)}</span>
-          <strong>${escapeHtml(countdown)}</strong>
+        <div class="flight-countdown" data-countdown-journey="${escapeHtml(e.id)}">
+          <span>${escapeHtml(s.label)}</span>
+          <strong>${escapeHtml(o)}</strong>
         </div>
       </div>
     </article>
-  `;
-}
-
-function renderFlights() {
-  const journeys = state.data.flightJourneys;
-  $("#flight-carousel").innerHTML = journeys.map(flightCard).join("");
-  $("#flight-dots").innerHTML = journeys.map((_, index) => `<span class="carousel-dot${index === 0 ? " is-active" : ""}"></span>`).join("");
-  $("#flight-index").textContent = `1 / ${journeys.length}`;
-
-  const carousel = $("#flight-carousel");
-  let scheduled = false;
-  $("#flight-carousel").onclick = function(ev) {
-    var btn = ev.target.closest(".flight-seat-btn");
-    if (btn) { ev.preventDefault(); ev.stopPropagation(); showSeatGuide(btn.dataset.seatGuide); return; }
-  };
-
-  carousel.addEventListener("scroll", () => {
-    if (scheduled) return;
-    scheduled = true;
-    requestAnimationFrame(() => {
-      const cards = $$(".flight-card", carousel);
-      const center = carousel.scrollLeft + carousel.clientWidth / 2;
-      let activeIndex = 0;
-      let distance = Infinity;
-      cards.forEach((card, index) => {
-        const cardCenter = card.offsetLeft + card.offsetWidth / 2;
-        if (Math.abs(cardCenter - center) < distance) {
-          distance = Math.abs(cardCenter - center);
-          activeIndex = index;
-        }
-      });
-      $$(".carousel-dot", $("#flight-dots")).forEach((dot, index) => dot.classList.toggle("is-active", index === activeIndex));
-      $("#flight-index").textContent = `${activeIndex + 1} / ${journeys.length}`;
-      scheduled = false;
-    });
-  }, { passive: true });
-}
-
-function updateFlightCountdowns() {
-  let closestAlert = null;
-  let closestMs = Infinity;
-  let alertSuppressed = false;
-  try { alertSuppressed = sessionStorage.getItem("flight-alert-dismissed"); } catch(e) {}
-
-  state.data.flightJourneys.forEach((journey) => {
-    const target = $(`[data-countdown-journey="${journey.id}"]`);
-    if (!target || target.dataset.placeholder === "true" || journey.placeholder) return;
-    const flights = journeyFlights(journey.id);
-    const status = journeyStatusAndTarget(flights);
-    $("strong", target).textContent = status.complete ? "已完成" : preciseCountdownText(status.target, "即将出发");
-    $("span", target).textContent = status.label;
-
-    // Urgency check for departing flights
-    if (!status.complete) {
-      const diff = status.target.getTime() - Date.now();
-      const card = target.closest(".flight-card");
-      if (diff < 3600000) { /* < 1h */
-        card?.classList.add("is-urgent", "is-critical");
-      } else if (diff < 10800000) { /* < 3h */
-        card?.classList.remove("is-critical");
-        card?.classList.add("is-urgent");
-      } else {
-        card?.classList.remove("is-urgent", "is-critical");
-      }
-      if (diff > 0 && diff < 10800000 && diff < closestMs) {
-        closestMs = diff;
-        closestAlert = { journey, flights, diff, card };
-      }
-    }
-  });
-
-  // Alert banner
-  const alert = $("#flight-alert");
-  if (!alert) return;
-  if (!closestAlert || closestAlert.diff <= 0 || alertSuppressed) {
-    alert.hidden = true;
-    return;
-  }
-  const flight = closestAlert.flights[0];
-  const cdText = preciseCountdownText(new Date(Date.now() + closestAlert.diff), "已出发");
-  const isCrit = closestAlert.diff < 3600000;
-  alert.classList.toggle("is-critical", isCrit);
-  alert.querySelector(".flight-alert__text").textContent = `距离 ${flight.flightNumber} 起飞还有 ${cdText}，请前往机场`;
-  alert.hidden = false;
-}
-
-function costText(cost) {
-  if (cost.amount !== undefined) return `${cost.item} · ${cost.currency} ${cost.amount}`;
-  if (cost.standard !== undefined && cost.standard !== null) return `${cost.item} · ${cost.currency} ${cost.standard}`;
-  if (cost.discounted !== undefined && cost.discounted !== null) return `${cost.item} · ${cost.currency} ${cost.discounted}`;
-  if (cost.amountOptions) return `${cost.item} · ${cost.currency} ${cost.amountOptions.join(" / ")}`;
-  return cost.item;
-}
-
-function ticketsForDay(day) {
-  if (!moduleEnabled("itinerary")) return [];
-  return (state.data.ticketPlanning?.items || []).filter((ticket) =>
-    ticket.dayId ? ticket.dayId === day.id : ticket.day === day.day
-  );
-}
-
-function ticketsForSchedule(day, item) {
-  if (!moduleEnabled("itinerary")) return [];
-  const tickets = ticketsForDay(day);
-  if (Array.isArray(item.ticketIds)) return tickets.filter((ticket) => item.ticketIds.includes(ticket.id));
-  if (item.id) {
-    const explicit = tickets.filter((ticket) => (ticket.scheduleItemIds || ticket.itemIds || []).includes(item.id));
-    if (explicit.length) return explicit;
-  }
-  const lowerText = String(item.text || item.title || "").toLocaleLowerCase();
-  return tickets.filter((ticket) => (ticket.scheduleMatchTerms || []).some((term) => lowerText.includes(term.toLocaleLowerCase())));
-}
-
-// Assign each ticket to exactly ONE schedule item so it never renders twice.
-function assignTickets(day, schedule) {
-  const map = new Map();
-  const put = (itemId, ticket) => {
-    if (!map.has(itemId)) map.set(itemId, []);
-    map.get(itemId).push(ticket);
-  };
-  ticketsForDay(day).forEach((ticket) => {
-    const ids = ticket.scheduleItemIds || ticket.itemIds || [];
-    let target = schedule.find((it) => ids.includes(it.id));
-    if (!target) target = schedule.find((it) => Array.isArray(it.ticketIds) && it.ticketIds.includes(ticket.id));
-    if (!target) {
-      const terms = (ticket.scheduleMatchTerms || []).map((t) => t.toLocaleLowerCase());
-      target = schedule.find((it) => terms.some((term) => String(it.text || it.title || "").toLocaleLowerCase().includes(term)));
-    }
-    if (!target) target = schedule[0];
-    if (target) put(target.id, ticket);
-  });
-  return map;
-}
-
-function isTicketPurchased(ticket) {
-  return ticket.purchaseStatus === "purchased" || state.purchasedTickets.has(ticket.id);
-}
-
-function ticketRequirement(ticket) {
-  return ({
-    "advance-required": "需提前购票",
-    "advance-recommended": "建议预约",
-    "needs-confirmation": "购票方式待确认"
-  })[ticket.requirement] || "门票信息";
-}
-
-function ticketTitle(ticket) {
-  return ticket.name || ticket.attraction?.nameZh || ticket.attraction?.name || "门票详情";
-}
-
-function ticketGuidance(ticket) {
-  const guidance = ticket.guidance || ticket.notes || [];
-  return Array.isArray(guidance) ? guidance.join("·") : String(guidance || "");
-}
-
-function ticketDocument(ticket) {
-  const document = ticket.document || ticket.booking?.document;
-  if (document && typeof document === "object") {
-    return { url: document.url || document.path || "", type: document.type || "", label: document.label || "查看票据" };
-  }
-  const url = ticket.documentUrl || ticket.booking?.documentUrl || "";
-  return url ? { url, type: "", label: ticket.documentLabel || "查看票据" } : null;
-}
-
-function inlineTicketMarkup(ticket) {
-  const purchased = isTicketPurchased(ticket);
-  const title = ticketTitle(ticket);
-  return `
-    <div class="schedule-ticket ${purchased ? "is-purchased" : `is-${escapeHtml(ticket.requirement)}`}" data-inline-ticket="${escapeHtml(ticket.id)}">
+  `}function renderFlights(){const e=state.data.flightJourneys;$("#flight-carousel").innerHTML=e.map(flightCard).join(""),$("#flight-dots").innerHTML=e.map((r,i)=>`<span class="carousel-dot${i===0?" is-active":""}"></span>`).join(""),$("#flight-index").textContent=`1 / ${e.length}`;const t=$("#flight-carousel");let a=!1;$("#flight-carousel").onclick=function(r){var i=r.target.closest(".flight-seat-btn");if(i){r.preventDefault(),r.stopPropagation(),showSeatGuide(i.dataset.seatGuide);return}},t.addEventListener("scroll",()=>{a||(a=!0,requestAnimationFrame(()=>{const r=$$(".flight-card",t),i=t.scrollLeft+t.clientWidth/2;let s=0,o=1/0;r.forEach((c,n)=>{const d=c.offsetLeft+c.offsetWidth/2;Math.abs(d-i)<o&&(o=Math.abs(d-i),s=n)}),$$(".carousel-dot",$("#flight-dots")).forEach((c,n)=>c.classList.toggle("is-active",n===s)),$("#flight-index").textContent=`${s+1} / ${e.length}`,a=!1}))},{passive:!0})}function updateFlightCountdowns(){let e=null,t=1/0,a=!1;try{a=sessionStorage.getItem("flight-alert-dismissed")}catch{}state.data.flightJourneys.forEach(c=>{const n=$(`[data-countdown-journey="${c.id}"]`);if(!n||n.dataset.placeholder==="true"||c.placeholder)return;const d=journeyFlights(c.id),f=journeyStatusAndTarget(d);if($("strong",n).textContent=f.complete?"\u5DF2\u5B8C\u6210":preciseCountdownText(f.target,"\u5373\u5C06\u51FA\u53D1"),$("span",n).textContent=f.label,!f.complete){const p=f.target.getTime()-Date.now(),l=n.closest(".flight-card");p<36e5?l?.classList.add("is-urgent","is-critical"):p<108e5?(l?.classList.remove("is-critical"),l?.classList.add("is-urgent")):l?.classList.remove("is-urgent","is-critical"),p>0&&p<108e5&&p<t&&(t=p,e={journey:c,flights:d,diff:p,card:l})}});const r=$("#flight-alert");if(!r)return;if(!e||e.diff<=0||a){r.hidden=!0;return}const i=e.flights[0],s=preciseCountdownText(new Date(Date.now()+e.diff),"\u5DF2\u51FA\u53D1"),o=e.diff<36e5;r.classList.toggle("is-critical",o),r.querySelector(".flight-alert__text").textContent=`\u8DDD\u79BB ${i.flightNumber} \u8D77\u98DE\u8FD8\u6709 ${s}\uFF0C\u8BF7\u524D\u5F80\u673A\u573A`,r.hidden=!1}function costText(e){return e.amount!==void 0?`${e.item} \xB7 ${e.currency} ${e.amount}`:e.standard!==void 0&&e.standard!==null?`${e.item} \xB7 ${e.currency} ${e.standard}`:e.discounted!==void 0&&e.discounted!==null?`${e.item} \xB7 ${e.currency} ${e.discounted}`:e.amountOptions?`${e.item} \xB7 ${e.currency} ${e.amountOptions.join(" / ")}`:e.item}function ticketsForDay(e){return moduleEnabled("itinerary")?(state.data.ticketPlanning?.items||[]).filter(t=>t.dayId?t.dayId===e.id:t.day===e.day):[]}function ticketsForSchedule(e,t){if(!moduleEnabled("itinerary"))return[];const a=ticketsForDay(e);if(Array.isArray(t.ticketIds))return a.filter(i=>t.ticketIds.includes(i.id));if(t.id){const i=a.filter(s=>(s.scheduleItemIds||s.itemIds||[]).includes(t.id));if(i.length)return i}const r=String(t.text||t.title||"").toLocaleLowerCase();return a.filter(i=>(i.scheduleMatchTerms||[]).some(s=>r.includes(s.toLocaleLowerCase())))}function assignTickets(e,t){const a=new Map,r=(i,s)=>{a.has(i)||a.set(i,[]),a.get(i).push(s)};return ticketsForDay(e).forEach(i=>{const s=i.scheduleItemIds||i.itemIds||[];let o=t.find(c=>s.includes(c.id));if(o||(o=t.find(c=>Array.isArray(c.ticketIds)&&c.ticketIds.includes(i.id))),!o){const c=(i.scheduleMatchTerms||[]).map(n=>n.toLocaleLowerCase());o=t.find(n=>c.some(d=>String(n.text||n.title||"").toLocaleLowerCase().includes(d)))}o||(o=t[0]),o&&r(o.id,i)}),a}function isTicketPurchased(e){return e.purchaseStatus==="purchased"||state.purchasedTickets.has(e.id)}function ticketRequirement(e){return{"advance-required":"\u9700\u63D0\u524D\u8D2D\u7968","advance-recommended":"\u5EFA\u8BAE\u9884\u7EA6","needs-confirmation":"\u8D2D\u7968\u65B9\u5F0F\u5F85\u786E\u8BA4"}[e.requirement]||"\u95E8\u7968\u4FE1\u606F"}function ticketTitle(e){return e.name||e.attraction?.nameZh||e.attraction?.name||"\u95E8\u7968\u8BE6\u60C5"}function ticketGuidance(e){const t=e.guidance||e.notes||[];return Array.isArray(t)?t.join("\xB7"):String(t||"")}function ticketDocument(e){const t=e.document||e.booking?.document;if(t&&typeof t=="object")return{url:t.url||t.path||"",type:t.type||"",label:t.label||"\u67E5\u770B\u7968\u636E"};const a=e.documentUrl||e.booking?.documentUrl||"";return a?{url:a,type:"",label:e.documentLabel||"\u67E5\u770B\u7968\u636E"}:null}function inlineTicketMarkup(e){const t=isTicketPurchased(e),a=ticketTitle(e);return`
+    <div class="schedule-ticket ${t?"is-purchased":`is-${escapeHtml(e.requirement)}`}" data-inline-ticket="${escapeHtml(e.id)}">
       <label class="schedule-ticket__toggle">
-        <input type="checkbox" value="${escapeHtml(ticket.id)}" ${purchased ? "checked" : ""} aria-label="${purchased ? "取消已购票" : "标记为已购票"}：${escapeHtml(title)}">
-        <span class="schedule-ticket__check" aria-hidden="true">✓</span>
+        <input type="checkbox" value="${escapeHtml(e.id)}" ${t?"checked":""} aria-label="${t?"\u53D6\u6D88\u5DF2\u8D2D\u7968":"\u6807\u8BB0\u4E3A\u5DF2\u8D2D\u7968"}\uFF1A${escapeHtml(a)}">
+        <span class="schedule-ticket__check" aria-hidden="true">\u2713</span>
         <span class="schedule-ticket__content">
-          <span class="schedule-ticket__status">${purchased ? "已购票" : escapeHtml(ticketRequirement(ticket))}</span>
-          <strong>${escapeHtml(title)}</strong>
-          <small>${escapeHtml(ticketGuidance(ticket))}</small>
+          <span class="schedule-ticket__status">${t?"\u5DF2\u8D2D\u7968":escapeHtml(ticketRequirement(e))}</span>
+          <strong>${escapeHtml(a)}</strong>
+          <small>${escapeHtml(ticketGuidance(e))}</small>
         </span>
       </label>
-      <button type="button" class="schedule-ticket__open" data-ticket-open="${escapeHtml(ticket.id)}" aria-haspopup="dialog" aria-controls="ticket-dialog">查看</button>
-    </div>`;
-}
-
-function parseMeals(schedule) {
-  var mealNote = schedule.find(function(item) { return item.type === "note" && item.text && item.text.indexOf("🍽️") === 0; });
-  if (!mealNote) return { meals: null, filter: function(s) { return s; } };
-  var text = mealNote.text.replace(/^🍽️\s*/, "");
-  var meals = { breakfast: "", lunch: "", dinner: "" };
-  var parts = text.split(/[；;]/);
-  parts.forEach(function(p) {
-    p = p.trim(); if (!p) return;
-    if (p.indexOf("早餐") >= 0 || (p.indexOf("清淡") >= 0 && p.indexOf("追海豚") >= 0)) meals.breakfast = p.replace(/^早餐[:：]?\s*/, "").trim();
-    else if (p.indexOf("午餐") >= 0) meals.lunch = p.replace(/^午餐[:：]?\s*/, "").trim();
-    else if (p.indexOf("晚餐") >= 0) meals.dinner = p.replace(/^晚餐[:：]?\s*/, "").trim();
-    else if (p.indexOf("宵夜") >= 0 || p.indexOf("便利店") >= 0) meals.breakfast = p;
-  });
-  var filterFn = function(s) { return s.filter(function(item) { return item !== mealNote; }); };
-  return { meals: meals, filter: filterFn };
-}
-
-function dayCard(day) {
-  const today = todayForTrip();
-  const isToday = day.date === today;
-  const expanded = state.expandedDay === day.day;
-  const mealData = parseMeals(day.schedule);
-  const filteredSchedule = mealData.filter(day.schedule);
-  const ticketMap = assignTickets(day, filteredSchedule);
-  const schedule = filteredSchedule.map((item) => {
-    const destinations = navigationDestinations(item);
-    const mapLinks = destinations.map((destination) => `
-      <button type="button" class="schedule-map-link" data-map-query="${escapeHtml(destination.query)}" data-map-url="${escapeHtml(destination.url || "")}" data-map-label="${escapeHtml(destination.label)}" aria-haspopup="dialog" aria-controls="place-map" aria-label="查看 ${escapeHtml(destination.label)} 的地图">📍 ${escapeHtml(destination.label)}</button>
-    `).join("");
-    const typeEmoji = { flight: "✈️", transfer: "🚗", drive: "🚗", "check-in": "🏨", attraction: "🏛️", boat: "⛴️", hike: "🥾", rest: "💤", note: "📝" };
-    const typeLabel = { flight: "航程", transfer: "交通", drive: "自驾", "check-in": "入住", attraction: "景点", boat: "船程", hike: "徒步", rest: "休整", note: "备注" };
-    const typeTag = item.type ? `<span class="schedule-type-tag type-${escapeHtml(item.type)}">${typeEmoji[item.type] || ""} ${typeLabel[item.type] || ""}</span>` : "";
-    const scheduleTickets = (ticketMap.get(item.id) || []).map(inlineTicketMarkup).join("");
-    return `
+      <button type="button" class="schedule-ticket__open" data-ticket-open="${escapeHtml(e.id)}" aria-haspopup="dialog" aria-controls="ticket-dialog">\u67E5\u770B</button>
+    </div>`}function parseMeals(e){var t=e.find(function(o){return o.type==="note"&&o.text&&o.text.indexOf("\u{1F37D}\uFE0F")===0});if(!t)return{meals:null,filter:function(o){return o}};var a=t.text.replace(/^🍽️\s*/,""),r={breakfast:"",lunch:"",dinner:""},i=a.split(/[；;]/);i.forEach(function(o){o=o.trim(),o&&(o.indexOf("\u65E9\u9910")>=0||o.indexOf("\u6E05\u6DE1")>=0&&o.indexOf("\u8FFD\u6D77\u8C5A")>=0?r.breakfast=o.replace(/^早餐[:：]?\s*/,"").trim():o.indexOf("\u5348\u9910")>=0?r.lunch=o.replace(/^午餐[:：]?\s*/,"").trim():o.indexOf("\u665A\u9910")>=0?r.dinner=o.replace(/^晚餐[:：]?\s*/,"").trim():(o.indexOf("\u5BB5\u591C")>=0||o.indexOf("\u4FBF\u5229\u5E97")>=0)&&(r.breakfast=o))});var s=function(o){return o.filter(function(c){return c!==t})};return{meals:r,filter:s}}function dayCard(e){const t=todayForTrip(),a=e.date===t,r=state.expandedDay===e.day,i=parseMeals(e.schedule),s=i.filter(e.schedule),o=assignTickets(e,s),c=s.map(u=>{const m=navigationDestinations(u).map(v=>`
+      <button type="button" class="schedule-map-link" data-map-query="${escapeHtml(v.query)}" data-map-url="${escapeHtml(v.url||"")}" data-map-label="${escapeHtml(v.label)}" aria-haspopup="dialog" aria-controls="place-map" aria-label="\u67E5\u770B ${escapeHtml(v.label)} \u7684\u5730\u56FE">\u{1F4CD} ${escapeHtml(v.label)}</button>
+    `).join(""),y={flight:"\u2708\uFE0F",transfer:"\u{1F697}",drive:"\u{1F697}","check-in":"\u{1F3E8}",attraction:"\u{1F3DB}\uFE0F",boat:"\u26F4\uFE0F",hike:"\u{1F97E}",rest:"\u{1F4A4}",note:"\u{1F4DD}"},b={flight:"\u822A\u7A0B",transfer:"\u4EA4\u901A",drive:"\u81EA\u9A7E","check-in":"\u5165\u4F4F",attraction:"\u666F\u70B9",boat:"\u8239\u7A0B",hike:"\u5F92\u6B65",rest:"\u4F11\u6574",note:"\u5907\u6CE8"},k=u.type?`<span class="schedule-type-tag type-${escapeHtml(u.type)}">${y[u.type]||""} ${b[u.type]||""}</span>`:"",_=(o.get(u.id)||[]).map(inlineTicketMarkup).join("");return`
       <li class="schedule-item">
-        <span class="schedule-time">${escapeHtml(item.time)}</span>
+        <span class="schedule-time">${escapeHtml(u.time)}</span>
         <div class="schedule-content">
-          <div class="schedule-text">${typeTag}${escapeHtml(item.text)}</div>
-          ${scheduleTickets}
-          ${mapLinks ? `<div class="schedule-map-links">${mapLinks}</div>` : ""}
+          <div class="schedule-text">${k}${escapeHtml(u.text)}</div>
+          ${_}
+          ${m?`<div class="schedule-map-links">${m}</div>`:""}
         </div>
       </li>
-    `;
-  }).join("");
-  const notes = [...(day.notes || []), ...(day.sourceDateLabelConflict ? [day.sourceDateLabelConflict] : [])];
-  const costs = (day.costReferences || []).map((cost) => `<span class="cost-tag">${escapeHtml(costText(cost))}</span>`).join("");
-  const dayTickets = ticketsForDay(day);
-  const pendingTicketCount = dayTickets.filter((ticket) => !isTicketPurchased(ticket)).length;
-  const ticketSummary = dayTickets.length
-    ? `<span class="day-ticket-summary ${pendingTicketCount ? "has-pending" : "is-complete"}">${pendingTicketCount ? `${pendingTicketCount} 项待购票` : "门票已准备"}</span>`
-    : "";
-  return `
-    <article class="day-card${isToday ? " is-today" : ""}" data-day="${day.day}">
+    `}).join(""),n=[...e.notes||[],...e.sourceDateLabelConflict?[e.sourceDateLabelConflict]:[]],d=(e.costReferences||[]).map(u=>`<span class="cost-tag">${escapeHtml(costText(u))}</span>`).join(""),f=ticketsForDay(e),p=f.filter(u=>!isTicketPurchased(u)).length,l=f.length?`<span class="day-ticket-summary ${p?"has-pending":"is-complete"}">${p?`${p} \u9879\u5F85\u8D2D\u7968`:"\u95E8\u7968\u5DF2\u51C6\u5907"}</span>`:"";return`
+    <article class="day-card${a?" is-today":""}" data-day="${e.day}">
       <span class="day-dot" aria-hidden="true"></span>
-      <button class="day-toggle" type="button" aria-expanded="${expanded}" aria-controls="day-detail-${day.day}">
+      <button class="day-toggle" type="button" aria-expanded="${r}" aria-controls="day-detail-${e.day}">
         <span>
-          <span class="day-head"><span class="day-meta">DAY ${String(day.day).padStart(2, "0")} · ${escapeHtml(formatCompactDate(day.date))}${isToday ? " · 今天" : ""}</span> <span class="day-title">${escapeHtml(day.title)}</span>${day.tour ? `<span class="day-tour-tag"><span class="day-tour-tag__icon">🚐</span> ${escapeHtml(day.tour)}</span>` : ""}</span>
-          <span class="day-locations">${escapeHtml(day.locations.join(" → "))}</span>
-          ${ticketSummary}
+          <span class="day-head"><span class="day-meta">DAY ${String(e.day).padStart(2,"0")} \xB7 ${escapeHtml(formatCompactDate(e.date))}${a?" \xB7 \u4ECA\u5929":""}</span> <span class="day-title">${escapeHtml(e.title)}</span>${e.tour?`<span class="day-tour-tag"><span class="day-tour-tag__icon">\u{1F690}</span> ${escapeHtml(e.tour)}</span>`:""}</span>
+          <span class="day-locations">${escapeHtml(e.locations.join(" \u2192 "))}</span>
+          ${l}
         </span>
         <span class="day-chevron" aria-hidden="true">+</span>
       </button>
-      <div class="day-detail" id="day-detail-${day.day}" ${expanded ? "" : "hidden"}>
-        ${mealData.meals ? `<div class="day-meals"><span class="day-meals__title">🍽️ 今日三餐</span><div class="day-meals__row">${mealData.meals.breakfast ? `<div class="meal-tag meal-breakfast"><span class="meal-tag__emoji">🌅</span><span class="meal-tag__label">早餐</span><span class="meal-tag__text">${escapeHtml(mealData.meals.breakfast)}</span></div>` : ""}${mealData.meals.lunch ? `<div class="meal-tag meal-lunch"><span class="meal-tag__emoji">☀️</span><span class="meal-tag__label">午餐</span><span class="meal-tag__text">${escapeHtml(mealData.meals.lunch)}</span></div>` : ""}${mealData.meals.dinner ? `<div class="meal-tag meal-dinner"><span class="meal-tag__emoji">🌙</span><span class="meal-tag__label">晚餐</span><span class="meal-tag__text">${escapeHtml(mealData.meals.dinner)}</span></div>` : ""}</div></div>` : ""}
-        <ol class="schedule">${schedule}</ol>
-        ${costs ? `<div class="costs">${costs}</div>` : ""}
-        ${notes.map((note) => `<p class="detail-note">${escapeHtml(note)}</p>`).join("")}
+      <div class="day-detail" id="day-detail-${e.day}" ${r?"":"hidden"}>
+        ${i.meals?`<div class="day-meals"><span class="day-meals__title">\u{1F37D}\uFE0F \u4ECA\u65E5\u4E09\u9910</span><div class="day-meals__row">${i.meals.breakfast?`<div class="meal-tag meal-breakfast"><span class="meal-tag__emoji">\u{1F305}</span><span class="meal-tag__label">\u65E9\u9910</span><span class="meal-tag__text">${escapeHtml(i.meals.breakfast)}</span></div>`:""}${i.meals.lunch?`<div class="meal-tag meal-lunch"><span class="meal-tag__emoji">\u2600\uFE0F</span><span class="meal-tag__label">\u5348\u9910</span><span class="meal-tag__text">${escapeHtml(i.meals.lunch)}</span></div>`:""}${i.meals.dinner?`<div class="meal-tag meal-dinner"><span class="meal-tag__emoji">\u{1F319}</span><span class="meal-tag__label">\u665A\u9910</span><span class="meal-tag__text">${escapeHtml(i.meals.dinner)}</span></div>`:""}</div></div>`:""}
+        <ol class="schedule">${c}</ol>
+        ${d?`<div class="costs">${d}</div>`:""}
+        ${n.map(u=>`<p class="detail-note">${escapeHtml(u)}</p>`).join("")}
       </div>
     </article>
-  `;
-}
-
-function navigationDestinations(item) {
-  const policy = state.data.mapLinks?.navigationPolicy || { noNavigationTypes: [], selfNavigationTypes: [] };
-  if (policy.noNavigationTypes.includes(item.type)) return [];
-  const referencedPlaceIds = [...new Set([
-    ...(Array.isArray(item.placeIds) ? item.placeIds : []),
-    ...(item.placeId ? [item.placeId] : [])
-  ])];
-  if (referencedPlaceIds.length) {
-    return referencedPlaceIds.map((placeId) => state.data.places.find((place) => place.id === placeId)).filter(Boolean).map((place) => ({
-      id: place.id,
-      label: place.nameZh || place.name,
-      query: place.navigation?.query || place.googleMapsQuery || place.address || `${place.nameZh || place.name}${place.cityOrArea ? `, ${place.cityOrArea}` : ""}`,
-      directUrl: Boolean(place.navigation?.url || place.googleMapsUrl),
-      url: place.navigation?.url || place.googleMapsUrl || ""
-    }));
-  }
-  const text = String(item.text || item.title || "");
-  const lowerText = text.toLocaleLowerCase();
-  const explicit = (state.data.mapLinks?.navigationPlaces || [])
-    .filter((place) => place.matchTerms.some((term) => lowerText.includes(term.toLocaleLowerCase())))
-    .map((place) => ({
-      id: place.id,
-      label: place.label,
-      query: place.query,
-      priority: place.priority || 1,
-      matchIndex: Math.max(...place.matchTerms.map((term) => lowerText.lastIndexOf(term.toLocaleLowerCase())))
-    }));
-  const highestExplicitPriority = explicit.reduce((highest, place) => Math.max(highest, place.priority), 0);
-  const selectedExplicit = highestExplicitPriority > 1
-    ? explicit.filter((place) => place.priority === highestExplicitPriority)
-    : explicit;
-
-  const catalogPlaces = state.data.places
-    .filter((place) => [place.name, place.nameZh].filter(Boolean).some((name) => lowerText.includes(name.toLocaleLowerCase())))
-    .map((place) => ({
-      id: place.id,
-      label: place.nameZh || place.name,
-      query: place.googleMapsUrl || [place.name, place.cityOrArea].filter(Boolean).join(", "),
-      directUrl: Boolean(place.googleMapsUrl),
-      matchIndex: Math.max(...[place.name, place.nameZh].filter(Boolean).map((name) => lowerText.lastIndexOf(name.toLocaleLowerCase())))
-    }));
-
-  const restaurants = state.data.restaurants
-    .filter((restaurant) => lowerText.includes(restaurant.name.toLocaleLowerCase()))
-    .map((restaurant) => ({
-      id: `restaurant-${restaurant.name}`,
-      label: restaurant.name,
-      query: restaurant.googleMapsUrl || `${restaurant.name}, ${restaurant.city}`,
-      directUrl: Boolean(restaurant.googleMapsUrl),
-      matchIndex: lowerText.lastIndexOf(restaurant.name.toLocaleLowerCase())
-    }));
-
-  const specificExplicit = selectedExplicit.filter((place) => place.priority > 1);
-  let destinations = specificExplicit.length
-    ? [...specificExplicit, ...restaurants]
-    : catalogPlaces.length
-      ? [...catalogPlaces, ...restaurants]
-      : [...selectedExplicit, ...restaurants];
-  destinations = destinations.filter((place, index, all) => all.findIndex((candidate) => candidate.id === place.id) === index);
-
-  if (policy.selfNavigationTypes.includes(item.type) && destinations.length > 1 && !specificExplicit.length) {
-    destinations.sort((first, second) => second.matchIndex - first.matchIndex);
-    return [destinations[0]];
-  }
-  return destinations;
-}
-
-function currentTripDay() {
-  const today = todayForTrip();
-  return state.data.days.find((day) => day.date === today)?.day || null;
-}
-
-function renderTimeline() {
-  const today = currentTripDay();
-  state.expandedDay = today;
-  $("#day-count").textContent = `${state.data.days.length} DAYS`;
-  $("#timeline").innerHTML = state.data.days.map(dayCard).join("");
-  $("#timeline").onclick = (event) => {
-    const ticketButton = event.target.closest("[data-ticket-open]");
-    if (ticketButton) {
-      openTicketDialog(ticketButton.dataset.ticketOpen, ticketButton);
-      return;
-    }
-    const toggle = event.target.closest(".day-toggle");
-    if (!toggle) return;
-    const card = toggle.closest(".day-card");
-    const dayNumber = Number(card.dataset.day);
-    const wasExpanded = toggle.getAttribute("aria-expanded") === "true";
-    $$(".day-toggle", $("#timeline")).forEach((button) => button.setAttribute("aria-expanded", "false"));
-    $$(".day-detail", $("#timeline")).forEach((detail) => { detail.hidden = true; });
-    if (!wasExpanded) {
-      toggle.setAttribute("aria-expanded", "true");
-      $(`#day-detail-${dayNumber}`).hidden = false;
-      state.expandedDay = dayNumber;
-    } else {
-      state.expandedDay = null;
-    }
-  };
-  $("#timeline").onchange = (event) => {
-    const checkbox = event.target.closest(".schedule-ticket input[type='checkbox']");
-    if (!checkbox) return;
-    if (checkbox.checked) state.purchasedTickets.add(checkbox.value);
-    else state.purchasedTickets.delete(checkbox.value);
-    saveTicketState(checkbox.value, checkbox.checked);
-    updateInlineTicketState(checkbox.value, checkbox.checked);
-  };
-}
-
-function updateInlineTicketState(ticketId, purchased) {
-  const ticketData = state.data.ticketPlanning.items.find((item) => item.id === ticketId);
-  if (!ticketData) return;
-  $$(`[data-inline-ticket="${ticketId}"]`).forEach((ticket) => {
-    ticket.classList.toggle("is-purchased", purchased);
-    ticket.querySelector("input").checked = purchased;
-    ticket.querySelector("input").setAttribute("aria-label", `${purchased ? "取消已购票" : "标记为已购票"}：${ticketTitle(ticketData)}`);
-    ticket.querySelector(".schedule-ticket__status").textContent = purchased ? "已购票" : ticketRequirement(ticketData);
-  });
-  const day = state.data.days.find((item) => ticketData.dayId ? item.id === ticketData.dayId : item.day === ticketData.day);
-  const dayCardElement = day ? $(`[data-day="${day.day}"]`) : null;
-  const badge = dayCardElement ? $(".day-ticket-summary", dayCardElement) : null;
-  const dayTickets = day ? ticketsForDay(day) : [];
-  const pending = dayTickets.filter((ticket) => !isTicketPurchased(ticket)).length;
-  if (!badge) return;
-  badge.textContent = pending ? `${pending} 项待购票` : "门票已准备";
-  badge.classList.toggle("has-pending", pending > 0);
-  badge.classList.toggle("is-complete", pending === 0);
-}
-
-async function loadTicketState() {
-  state.purchasedTickets = new Set();
-}
-
-function saveTicketState(ticketId, completed) {
-  return saveSharedChange("tickets", { id: ticketId, completed }, completed ? "upsert" : "delete").catch(console.error);
-}
-
-function rentalStatus(rental) {
-  const pickup = new Date(`${rental.pickup.date}T${rental.pickup.time}:00${rental.pickup.utcOffset || "+00:00"}`);
-  const dropoff = new Date(`${rental.dropoff.date}T${rental.dropoff.time}:00${rental.dropoff.utcOffset || "+00:00"}`);
-  const now = new Date();
-  if (now < pickup) return { label: "距取车", target: pickup, complete: false };
-  if (now < dropoff) return { label: "距还车", target: dropoff, complete: false };
-  return { label: "已超过预约还车时间", target: dropoff, complete: true };
-}
-
-function renderRental() {
-  const transport = state.data.groundTransport;
-  const rental = transport.rentalCar;
-  $("#rental-provider-label").textContent = rental.company;
-  const status = rentalStatus(rental);
-  const vehicle = rental.vehicle || {};
-  const price = rental.price || {};
-  $("#rental-card").innerHTML = `
+  `}function navigationDestinations(e){const t=state.data.mapLinks?.navigationPolicy||{noNavigationTypes:[],selfNavigationTypes:[]};if(t.noNavigationTypes.includes(e.type))return[];const a=[...new Set([...Array.isArray(e.placeIds)?e.placeIds:[],...e.placeId?[e.placeId]:[]])];if(a.length)return a.map(l=>state.data.places.find(u=>u.id===l)).filter(Boolean).map(l=>({id:l.id,label:l.nameZh||l.name,query:l.navigation?.query||l.googleMapsQuery||l.address||`${l.nameZh||l.name}${l.cityOrArea?`, ${l.cityOrArea}`:""}`,directUrl:!!(l.navigation?.url||l.googleMapsUrl),url:l.navigation?.url||l.googleMapsUrl||""}));const i=String(e.text||e.title||"").toLocaleLowerCase(),s=(state.data.mapLinks?.navigationPlaces||[]).filter(l=>l.matchTerms.some(u=>i.includes(u.toLocaleLowerCase()))).map(l=>({id:l.id,label:l.label,query:l.query,priority:l.priority||1,matchIndex:Math.max(...l.matchTerms.map(u=>i.lastIndexOf(u.toLocaleLowerCase())))})),o=s.reduce((l,u)=>Math.max(l,u.priority),0),c=o>1?s.filter(l=>l.priority===o):s,n=state.data.places.filter(l=>[l.name,l.nameZh].filter(Boolean).some(u=>i.includes(u.toLocaleLowerCase()))).map(l=>({id:l.id,label:l.nameZh||l.name,query:l.googleMapsUrl||[l.name,l.cityOrArea].filter(Boolean).join(", "),directUrl:!!l.googleMapsUrl,matchIndex:Math.max(...[l.name,l.nameZh].filter(Boolean).map(u=>i.lastIndexOf(u.toLocaleLowerCase())))})),d=state.data.restaurants.filter(l=>i.includes(l.name.toLocaleLowerCase())).map(l=>({id:`restaurant-${l.name}`,label:l.name,query:l.googleMapsUrl||`${l.name}, ${l.city}`,directUrl:!!l.googleMapsUrl,matchIndex:i.lastIndexOf(l.name.toLocaleLowerCase())})),f=c.filter(l=>l.priority>1);let p=f.length?[...f,...d]:n.length?[...n,...d]:[...c,...d];return p=p.filter((l,u,g)=>g.findIndex(m=>m.id===l.id)===u),t.selfNavigationTypes.includes(e.type)&&p.length>1&&!f.length?(p.sort((l,u)=>u.matchIndex-l.matchIndex),[p[0]]):p}function currentTripDay(){const e=todayForTrip();return state.data.days.find(t=>t.date===e)?.day||null}function renderTimeline(){const e=currentTripDay();state.expandedDay=e,$("#day-count").textContent=`${state.data.days.length} DAYS`,$("#timeline").innerHTML=state.data.days.map(dayCard).join(""),$("#timeline").onclick=t=>{const a=t.target.closest("[data-ticket-open]");if(a){openTicketDialog(a.dataset.ticketOpen,a);return}const r=t.target.closest(".day-toggle");if(!r)return;const i=r.closest(".day-card"),s=Number(i.dataset.day),o=r.getAttribute("aria-expanded")==="true";$$(".day-toggle",$("#timeline")).forEach(c=>c.setAttribute("aria-expanded","false")),$$(".day-detail",$("#timeline")).forEach(c=>{c.hidden=!0}),o?state.expandedDay=null:(r.setAttribute("aria-expanded","true"),$(`#day-detail-${s}`).hidden=!1,state.expandedDay=s)},$("#timeline").onchange=t=>{const a=t.target.closest(".schedule-ticket input[type='checkbox']");a&&(a.checked?state.purchasedTickets.add(a.value):state.purchasedTickets.delete(a.value),saveTicketState(a.value,a.checked),updateInlineTicketState(a.value,a.checked))}}function updateInlineTicketState(e,t){const a=state.data.ticketPlanning.items.find(n=>n.id===e);if(!a)return;$$(`[data-inline-ticket="${e}"]`).forEach(n=>{n.classList.toggle("is-purchased",t),n.querySelector("input").checked=t,n.querySelector("input").setAttribute("aria-label",`${t?"\u53D6\u6D88\u5DF2\u8D2D\u7968":"\u6807\u8BB0\u4E3A\u5DF2\u8D2D\u7968"}\uFF1A${ticketTitle(a)}`),n.querySelector(".schedule-ticket__status").textContent=t?"\u5DF2\u8D2D\u7968":ticketRequirement(a)});const r=state.data.days.find(n=>a.dayId?n.id===a.dayId:n.day===a.day),i=r?$(`[data-day="${r.day}"]`):null,s=i?$(".day-ticket-summary",i):null,c=(r?ticketsForDay(r):[]).filter(n=>!isTicketPurchased(n)).length;s&&(s.textContent=c?`${c} \u9879\u5F85\u8D2D\u7968`:"\u95E8\u7968\u5DF2\u51C6\u5907",s.classList.toggle("has-pending",c>0),s.classList.toggle("is-complete",c===0))}async function loadTicketState(){state.purchasedTickets=new Set}function saveTicketState(e,t){return saveSharedChange("tickets",{id:e,completed:t},t?"upsert":"delete").catch(console.error)}function rentalStatus(e){const t=new Date(`${e.pickup.date}T${e.pickup.time}:00${e.pickup.utcOffset||"+00:00"}`),a=new Date(`${e.dropoff.date}T${e.dropoff.time}:00${e.dropoff.utcOffset||"+00:00"}`),r=new Date;return r<t?{label:"\u8DDD\u53D6\u8F66",target:t,complete:!1}:r<a?{label:"\u8DDD\u8FD8\u8F66",target:a,complete:!1}:{label:"\u5DF2\u8D85\u8FC7\u9884\u7EA6\u8FD8\u8F66\u65F6\u95F4",target:a,complete:!0}}function renderRental(){const e=state.data.groundTransport,t=e.rentalCar;$("#rental-provider-label").textContent=t.company;const a=rentalStatus(t),r=t.vehicle||{},i=t.price||{};$("#rental-card").innerHTML=`
     <article class="rental-panel">
       <div class="return-deadline">
-        <span class="return-deadline__label">重要 · 还车截止时间</span>
-        <strong>${escapeHtml(formatCompactDate(rental.dropoff.date))} <time>${escapeHtml(rental.dropoff.time)}</time> 前</strong>
-        <span>${escapeHtml(rental.dropoff.timeZoneLabel)}</span>
-        <p>${escapeHtml(rental.dropoff.vehicleReturnPoint)}</p>
+        <span class="return-deadline__label">\u91CD\u8981 \xB7 \u8FD8\u8F66\u622A\u6B62\u65F6\u95F4</span>
+        <strong>${escapeHtml(formatCompactDate(t.dropoff.date))} <time>${escapeHtml(t.dropoff.time)}</time> \u524D</strong>
+        <span>${escapeHtml(t.dropoff.timeZoneLabel)}</span>
+        <p>${escapeHtml(t.dropoff.vehicleReturnPoint)}</p>
         <div class="return-deadline__timer" id="return-deadline-timer"></div>
-        <p class="return-deadline__warning">${escapeHtml(rental.dropoff.deadlineWarning)}</p>
-        <small>建议 ${escapeHtml(rental.dropoff.recommendedArrivalTime)} 抵达机场区域，预留还车及值机时间。</small>
+        <p class="return-deadline__warning">${escapeHtml(t.dropoff.deadlineWarning)}</p>
+        <small>\u5EFA\u8BAE ${escapeHtml(t.dropoff.recommendedArrivalTime)} \u62B5\u8FBE\u673A\u573A\u533A\u57DF\uFF0C\u9884\u7559\u8FD8\u8F66\u53CA\u503C\u673A\u65F6\u95F4\u3002</small>
       </div>
       <div class="rental-countdown" id="rental-countdown">
-        <span>${escapeHtml(status.label)}</span>
-        <strong>${status.complete ? `请立即联系 ${escapeHtml(rental.company)}` : escapeHtml(countdownText(status.target))}</strong>
-        <small>${formatCompactDate(rental.dropoff.date)} ${escapeHtml(rental.dropoff.time)} 前 · ${escapeHtml(rental.dropoff.vehicleReturnPoint)}</small>
+        <span>${escapeHtml(a.label)}</span>
+        <strong>${a.complete?`\u8BF7\u7ACB\u5373\u8054\u7CFB ${escapeHtml(t.company)}`:escapeHtml(countdownText(a.target))}</strong>
+        <small>${formatCompactDate(t.dropoff.date)} ${escapeHtml(t.dropoff.time)} \u524D \xB7 ${escapeHtml(t.dropoff.vehicleReturnPoint)}</small>
       </div>
       <div class="rental-details">
-        <div class="rental-car">${escapeHtml(rental.company)} · ${escapeHtml(vehicle.example)}</div>
-        <div class="rental-sub">${escapeHtml(vehicle.class)} · ${rental.unlimitedKilometers ? "无限里程" : "里程条款见订单"}</div>
+        <div class="rental-car">${escapeHtml(t.company)} \xB7 ${escapeHtml(r.example)}</div>
+        <div class="rental-sub">${escapeHtml(r.class)} \xB7 ${t.unlimitedKilometers?"\u65E0\u9650\u91CC\u7A0B":"\u91CC\u7A0B\u6761\u6B3E\u89C1\u8BA2\u5355"}</div>
         <div class="rental-stops">
           <div class="rental-stop">
             <span class="rental-stop__label">PICK UP</span>
-            <div><b>${formatCompactDate(rental.pickup.date)} ${escapeHtml(rental.pickup.time)}</b><span>${escapeHtml(rental.pickup.location)}<br>${escapeHtml(rental.pickup.address)}</span></div>
+            <div><b>${formatCompactDate(t.pickup.date)} ${escapeHtml(t.pickup.time)}</b><span>${escapeHtml(t.pickup.location)}<br>${escapeHtml(t.pickup.address)}</span></div>
           </div>
           <div class="rental-stop">
             <span class="rental-stop__label">RETURN</span>
-            <div><b>${formatCompactDate(rental.dropoff.date)} ${escapeHtml(rental.dropoff.time)}</b><span>${escapeHtml(rental.dropoff.vehicleReturnPoint)}<br>建议 ${escapeHtml(rental.dropoff.recommendedArrivalTime)} 抵达机场区域</span></div>
+            <div><b>${formatCompactDate(t.dropoff.date)} ${escapeHtml(t.dropoff.time)}</b><span>${escapeHtml(t.dropoff.vehicleReturnPoint)}<br>\u5EFA\u8BAE ${escapeHtml(t.dropoff.recommendedArrivalTime)} \u62B5\u8FBE\u673A\u573A\u533A\u57DF</span></div>
           </div>
         </div>
-        <div class="rental-price"><span>柜台支付 · ${rental.rentalPeriodDays} 天</span><strong>${escapeHtml(price.currency)} ${Number(price.payAtCounter).toFixed(2)}</strong></div>
+        <div class="rental-price"><span>\u67DC\u53F0\u652F\u4ED8 \xB7 ${t.rentalPeriodDays} \u5929</span><strong>${escapeHtml(i.currency)} ${Number(i.payAtCounter).toFixed(2)}</strong></div>
       </div>
     </article>
-  `;
-  const insurance = (rental.insurance || []).map((item) => `<li>${escapeHtml(item)}</li>`).join("");
-  const panels = {
-    checklist: transport.rentalChecklist.map((rule) => `<li>${escapeHtml(rule)}</li>`).join(""),
-    insurance,
-    driving: `${(transport.drivingNotes || []).map((rule) => `<li>${escapeHtml(rule)}</li>`).join("")}${(transport.drivingReferenceLinks || []).map((link) => `<li><a href="${escapeHtml(link.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(link.label)} ↗</a></li>`).join("")}`
-  };
-  const notes = $("#drive-notes");
-  notes.innerHTML = `
-    <div class="drive-note-tabs" role="group" aria-label="自驾注意事项">
-      <button type="button" aria-expanded="true" aria-controls="drive-note-content" data-drive-note="checklist">取还车检查</button>
-      <button type="button" aria-expanded="false" aria-controls="drive-note-content" data-drive-note="insurance">订单保障</button>
-      <button type="button" aria-expanded="false" aria-controls="drive-note-content" data-drive-note="driving">驾驶提醒</button>
+  `;const s=(t.insurance||[]).map(n=>`<li>${escapeHtml(n)}</li>`).join(""),o={checklist:e.rentalChecklist.map(n=>`<li>${escapeHtml(n)}</li>`).join(""),insurance:s,driving:`${(e.drivingNotes||[]).map(n=>`<li>${escapeHtml(n)}</li>`).join("")}${(e.drivingReferenceLinks||[]).map(n=>`<li><a href="${escapeHtml(n.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(n.label)} \u2197</a></li>`).join("")}`},c=$("#drive-notes");c.innerHTML=`
+    <div class="drive-note-tabs" role="group" aria-label="\u81EA\u9A7E\u6CE8\u610F\u4E8B\u9879">
+      <button type="button" aria-expanded="true" aria-controls="drive-note-content" data-drive-note="checklist">\u53D6\u8FD8\u8F66\u68C0\u67E5</button>
+      <button type="button" aria-expanded="false" aria-controls="drive-note-content" data-drive-note="insurance">\u8BA2\u5355\u4FDD\u969C</button>
+      <button type="button" aria-expanded="false" aria-controls="drive-note-content" data-drive-note="driving">\u9A7E\u9A76\u63D0\u9192</button>
     </div>
-    <div class="drive-note-panel" id="drive-note-content"><ul>${panels.checklist}</ul></div>`;
-  notes.onclick = (event) => {
-    const button = event.target.closest("button[data-drive-note]");
-    if (!button) return;
-    const collapse = button.getAttribute("aria-expanded") === "true";
-    $$("button[data-drive-note]", notes).forEach((item) => item.setAttribute("aria-expanded", String(item === button && !collapse)));
-    const panel = $(".drive-note-panel", notes);
-    panel.hidden = collapse;
-    if (!collapse) panel.innerHTML = `<ul>${panels[button.dataset.driveNote]}</ul>`;
-  };
-}
-
-function updateRentalCountdown() {
-  const dropoff = state.data.groundTransport.rentalCar.dropoff;
-  const deadline = new Date(`${dropoff.date}T${dropoff.time}:00${dropoff.utcOffset}`);
-  const remaining = deadline.getTime() - Date.now();
-  $("#return-deadline-timer").textContent = remaining > 0
-    ? `距还车截止 ${preciseCountdownText(deadline)}`
-    : "预约还车时间已过 · 如尚未还车，请立即联系租车公司";
-  $(".return-deadline").classList.toggle("is-urgent", remaining <= 86400000);
-  const panel = $("#rental-countdown");
-  if (!panel) return;
-  const status = rentalStatus(state.data.groundTransport.rentalCar);
-  $("span", panel).textContent = status.label;
-  $("strong", panel).textContent = status.complete ? `请立即联系 ${state.data.groundTransport.rentalCar.company}` : countdownText(status.target);
-}
-
-function loadTodoState() { state.todos = (state.data.preTrip?.packingItems || []).map((item, i) => ({ id: item.id || `pack-${i}`, text: item.text, completed: false, group: item.group || '' })); }
-
-function createRuntimeAdapters() {
-  const storage = window.TravelRuntimeStorage;
-  if (!storage?.createAdapter) throw new Error("runtime-storage.js is required");
-  const persistence = state.config.persistence || { mode: "local" };
-  const sharedCollections = new Set(Array.isArray(persistence.sharedCollections)
-    ? persistence.sharedCollections
-    : ["todos", "tickets", "ledger"]);
-  const tripId = state.data.metadata.tripId;
-  const enabledCollections = [
-    ...(moduleEnabled("todo") ? ["todos"] : []),
-    ...(moduleEnabled("itinerary") ? ["tickets"] : [])
-  ];
-  const localCollections = enabledCollections.filter((collection) => persistence.mode !== "d1" || !sharedCollections.has(collection));
-  const d1Collections = enabledCollections.filter((collection) => persistence.mode === "d1" && sharedCollections.has(collection));
-  const localAdapter = localCollections.length ? storage.createAdapter({ mode: "local", tripId, collections: localCollections }) : null;
-  const d1Adapter = d1Collections.length ? storage.createAdapter({
-    mode: "d1",
-    tripId,
-    apiBase: persistence.apiBase || "/api/trip",
-    collections: d1Collections
-  }) : null;
-  state.runtimeAdapters = {};
-  localCollections.forEach((collection) => { state.runtimeAdapters[collection] = localAdapter; });
-  d1Collections.forEach((collection) => { state.runtimeAdapters[collection] = d1Adapter; });
-}
-
-async function loadSharedState() {
-  const adapters = [...new Set(Object.values(state.runtimeAdapters).filter(Boolean))];
-  const todoAdapter = state.runtimeAdapters.todos;
-  let hasLocalTodoSnapshot = true;
-  if (todoAdapter?.mode === "local" && todoAdapter.storageKey) {
-    try { hasLocalTodoSnapshot = localStorage.getItem(todoAdapter.storageKey) !== null; }
-    catch { hasLocalTodoSnapshot = false; }
-  }
-  const snapshots = await Promise.all(adapters.map(async (adapter) => [adapter, await adapter.load()]));
-  const snapshotFor = (collection) => snapshots.find(([adapter]) => adapter === state.runtimeAdapters[collection])?.[1] || {};
-  const todoSnapshot = snapshotFor("todos");
-  const ticketSnapshot = snapshotFor("tickets");
-  state.todos = Array.isArray(todoSnapshot.todos) ? todoSnapshot.todos : [];
-  state.purchasedTickets = new Set((Array.isArray(ticketSnapshot.tickets) ? ticketSnapshot.tickets : []).filter((item) => item.completed).map((item) => item.id));
-  const authoredTodos = state.data.preTrip?.todoItems || state.data.preTrip?.packingItems || [];
-  if (todoAdapter?.mode === "local" && !hasLocalTodoSnapshot && !state.todos.length && authoredTodos.length) {
-    state.todos = authoredTodos.map((item, index) => ({
-      id: String(item.id || `todo-initial-${index + 1}`),
-      text: String(item.text || item.title || "").trim(),
-      completed: Boolean(item.completed),
-      group: item.group || ''
-    })).filter((item) => item.text);
-    await Promise.all(state.todos.map((todo) => todoAdapter.applyChange("todos", todo, "upsert")));
-  }
-}
-
-async function saveSharedChange(collection, value, op = "upsert") {
-  const adapter = state.runtimeAdapters[collection];
-  if (!adapter) return null;
-  return adapter.applyChange(collection, value, op);
-}
-
-function saveTodoState() { return Promise.all(state.todos.map((todo) => saveSharedChange("todos", todo))); }
-
-function renderTodoList() {
-  const completed = state.todos.filter((todo) => todo.completed).length;
-  const progressText = completed + " / " + state.todos.length;
-  $("#todo-progress").textContent = progressText;
-  const badge = $("#todo-progress-badge");
-  if (badge) badge.textContent = progressText;
-
-  // Category emojis
-  const catEmoji = {
-    "出门必备": "🧳", "衣服": "👕", "摄影设备": "📷",
-    "洗漱药品": "💊", "证件&卡": "📋", "特别提醒": "⚠️"
-  };
-
-  // Item emojis based on keywords
-  function itemEmoji(text) {
-    if (text.includes("护照")) return "🛂";
-    if (text.includes("充电")) return "🔌";
-    if (text.includes("电话卡")) return "📱";
-    if (text.includes("换汇")||text.includes("现金")) return "💵";
-    if (text.includes("潜水")) return "🤿";
-    if (text.includes("内衣")) return "👙";
-    if (text.includes("短袖")) return "👕";
-    if (text.includes("短裤")) return "🩳";
-    if (text.includes("鞋子")) return "👟";
-    if (text.includes("防晒服")) return "🧥";
-    if (text.includes("太阳帽")) return "🧢";
-    if (text.includes("口罩")) return "😷";
-    if (text.includes("墨镜")||text.includes("眼镜")) return "🕶️";
-    if (text.includes("雨伞")||text.includes("雨衣")) return "☂️";
-    if (text.includes("相机")) return "📸";
-    if (text.includes("无人机")) return "🛸";
-    if (text.includes("Action3")) return "🎥";
-    if (text.includes("蓝牙")) return "🎧";
-    if (text.includes("笔记本")) return "💻";
-    if (text.includes("读卡")) return "💾";
-    if (text.includes("牙刷")||text.includes("牙膏")) return "🪥";
-    if (text.includes("防晒霜")) return "🧴";
-    if (text.includes("剃须")) return "🪒";
-    if (text.includes("急救")) return "🩹";
-    if (text.includes("晕车")) return "💊";
-    if (text.includes("药品")) return "💊";
-    if (text.includes("肠胃")||text.includes("感冒")||text.includes("消炎")||text.includes("过敏")) return "💊";
-    if (text.includes("Visa")||text.includes("银联")) return "💳";
-    if (text.includes("打印签证")) return "🖨️";
-    if (text.includes("行程单")) return "🎫";
-    if (text.includes("宠物")) return "🐱";
-    if (text.includes("入境")) return "🛩️";
-    return "📌";
-  }
-
-  const groups = {};
-  state.todos.forEach(todo => {
-    const g = todo.group || "其他";
-    if (!groups[g]) groups[g] = [];
-    groups[g].push(todo);
-  });
-
-  const groupOrder = (state.data.preTrip?.packingGroups || Object.keys(groups));
-  let html = "";
-
-  groupOrder.forEach(groupName => {
-    const items = groups[groupName];
-    if (!items || !items.length) return;
-    const emoji = catEmoji[groupName] || "📌";
-    html += '<div class="prep-section"><h3>' + emoji + ' ' + escapeHtml(groupName) + '</h3><div class="prep-grid">';
-    items.forEach(todo => {
-      const done = todo.completed;
-      html += '<div class="prep-card' + (done ? " is-done" : "") + '" data-todo-id="' + escapeHtml(todo.id) + '">' +
-        '<span class="prep-icon">' + itemEmoji(todo.text) + '</span>' +
-        '<span class="prep-text">' + escapeHtml(todo.text) + '</span>' +
-        '<input type="checkbox" ' + (done ? "checked" : "") + ' aria-label="完成：' + escapeHtml(todo.text) + '">' +
-        '</div>';
-    });
-    html += '</div></div>';
-  });
-
-  if (!Object.keys(groups).length) html = '<p class="todo-empty">还没有准备事项，添加第一项吧。</p>';
-  $("#todo-list").innerHTML = html;
-}
-
-function showSeatGuide(flightId) {
-  var f = state.data.flights.find(function(ff) { return ff.id === flightId; });
-  if (!f || !f.aircraft) return;
-  var a = f.aircraft;
-  var checkInTag = a.checkIn.online ? '<span class="checkin-card__online">可线上值机</span>' : '<span class="checkin-card__offline">仅柜台</span>';
-  var checkInTitle = a.checkIn.online ? '出发前' + escapeHtml(a.checkIn.opensBefore) + '开放' : '不支持线上值机';
-
-  var cols = a.cols || [];
-  var aisles = a.aisles || [];
-  var rows = a.rows || 0;
-  var rowOffset = a.rowOffset || 0;
-  var goodSeats = a.ratings?.good || [];
-  var badSeats = a.ratings?.bad || [];
-  var warnSeats = a.ratings?.warn || [];
-  var reasons = a.ratings?.reasons || {};
-
-  function seatIcon(color) {
-    return '<svg viewBox="0 0 32 36" class="sm-icon"><rect x="4" y="0" width="24" height="20" rx="6" fill="' + color + '"/><rect x="2" y="16" width="28" height="14" rx="4" fill="' + color + '"/><rect x="0" y="18" width="5" height="10" rx="2" fill="' + color + '" opacity=".7"/><rect x="27" y="18" width="5" height="10" rx="2" fill="' + color + '" opacity=".7"/></svg>';
-  }
-  var colors = { good: '#4caf50', warn: '#f4b740', bad: '#e57373', std: '#c8cdd2' };
-
-  var seatRows = '';
-  for (var r = 1; r <= rows; r++) {
-    var displayRow = r + rowOffset;
-    seatRows += '<div class="sm-row">';
-    seatRows += '<span class="sm-rownum">' + displayRow + '</span>';
-    cols.forEach(function(c, i) {
-      if (aisles.indexOf(i) > -1) seatRows += '<span class="sm-gap"></span>';
-      var seatId = String(r) + c;
-      var isGood = goodSeats.indexOf(seatId) >= 0;
-      var isBad = badSeats.indexOf(seatId) >= 0;
-      var isWarn = warnSeats.indexOf(seatId) >= 0;
-      var color = isGood ? colors.good : isBad ? colors.bad : isWarn ? colors.warn : colors.std;
-      var reason = reasons[seatId] || '';
-      var label = displayRow + c;
-      seatRows += '<span class="sm-seatwrap" title="' + escapeHtml(reason) + '">' + seatIcon(color) + '<span class="sm-label">' + escapeHtml(label) + '</span></span>';
-    });
-    seatRows += '<span class="sm-rownum sm-rownum-r">' + displayRow + '</span>';
-    seatRows += '</div>';
-  }
-
-  var seatMapHtml = '<div class="seatmap2">' +
-    '<div class="seatmap2__head"><span class="seatmap2__nose">▲ 机头</span></div>' +
-    '<div class="seatmap2__body">' + seatRows + '</div>' +
-    '<div class="seatmap2__foot"><span class="seatmap2__tail">▼ 机尾</span></div>' +
-    '<div class="seatmap2__legend">' +
-      '<span class="sml2">' + seatIcon(colors.good) + '推荐</span>' +
-      '<span class="sml2">' + seatIcon(colors.warn) + '留意</span>' +
-      '<span class="sml2">' + seatIcon(colors.bad) + '避开</span>' +
-      '<span class="sml2">' + seatIcon(colors.std) + '标准</span>' +
-    '</div>' +
-    '<p class="seatmap2__note">点击/悬停彩色座位查看理由 · 示意图，实际以航司为准</p>' +
-  '</div>';
-
-  var html = '<div class="checkin-card"><div class="checkin-card__method">' + checkInTitle + checkInTag + '</div><div class="checkin-card__note">' + escapeHtml(a.checkIn.method) + ' · ' + escapeHtml(a.checkIn.note) + '</div></div>' +
-    seatMapHtml +
-    '<div class="seat-guide__row" style="margin-top:12px"><div class="seat-guide__label"><span class="dot dot-blue"></span> 座位规格</div><div class="seat-guide__item"><span class="sg-seat">间距 ' + escapeHtml(a.seatPitch) + ' · 宽度 ' + escapeHtml(a.seatWidth) + ' · ' + escapeHtml(a.layout) + ' | ' + escapeHtml(String(a.totalSeats)) + '座</span></div></div>' +
-    (a.tips ? '<div class="seat-guide__tips">' + escapeHtml(a.tips) + '</div>' : '');
-
-  var title = f.flightNumber + ' · ' + f.airline.nameZh + ' · ' + a.type;
-  $('#seat-guide-dialog-title').textContent = title;
-  $('#seat-guide-dialog-body').innerHTML = html;
-  var dlg = $('#seat-guide-dialog');
-  if (typeof dlg.showModal === 'function') dlg.showModal(); else dlg.setAttribute('open', '');
-}
-
-
-
-
-function renderTravelPrep() {
-  renderTodoList();
-  $("#todo-form").onsubmit = (event) => {
-    event.preventDefault();
-    const input = $("#todo-input");
-    const text = input.value.trim();
-    if (!text) return;
-    state.todos.push({ id: `todo-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`, text, completed: false });
-    input.value = "";
-    saveSharedChange("todos", state.todos.at(-1)).catch(console.error);
-    renderTodoList();
-  };
-  $("#todo-list").onchange = (event) => {
-    const item = event.target.closest("[data-todo-id]");
-    if (!item || !event.target.matches("input[type='checkbox']")) return;
-    const todo = state.todos.find((entry) => entry.id === item.dataset.todoId);
-    todo.completed = event.target.checked;
-    saveSharedChange("todos", todo).catch(console.error);
-    renderTodoList();
-  };
-  $("#todo-list").onclick = (event) => {
-    // Click on card toggles checkbox (handled by onchange above)
-    // No delete button in D layout — keep for potential future use
-  };
-}
-
-function safeExternalUrl(value) {
-  const raw = String(value || "").trim();
-  if (!raw) return "";
-  try {
-    const url = new URL(raw, location.href);
-    return ["http:", "https:"].includes(url.protocol) ? url.href : "";
-  } catch {
-    return "";
-  }
-}
-
-function localAssetUrl(value) {
-  const raw = String(value || "").trim();
-  if (!raw || raw.startsWith("//") || /^[a-z][a-z0-9+.-]*:/i.test(raw)) return "";
-  try {
-    const url = new URL(raw, location.href);
-    return url.origin === location.origin ? url.href : "";
-  } catch {
-    return "";
-  }
-}
-
-let ticketDialogOpener = null;
-
-function openTicketDialog(ticketId, opener) {
-  const ticket = state.data.ticketPlanning?.items?.find((item) => item.id === ticketId);
-  const dialog = $("#ticket-dialog");
-  if (!ticket || !dialog) return;
-  ticketDialogOpener = opener || null;
-  $("#ticket-dialog-title").textContent = ticketTitle(ticket);
-  const document = ticketDocument(ticket);
-  const localDocument = localAssetUrl(document?.url);
-  const externalDocument = !localDocument ? safeExternalUrl(document?.url) : "";
-  const officialUrl = safeExternalUrl(ticket.officialUrl || ticket.booking?.officialUrl || ticket.booking?.purchaseUrl);
-  const extension = localDocument.split(/[?#]/)[0].split(".").at(-1)?.toLocaleLowerCase();
-  let preview = "";
-  if (localDocument && ["png", "jpg", "jpeg", "webp", "gif", "svg"].includes(extension)) {
-    preview = `<img class="ticket-dialog__preview" src="${escapeHtml(localDocument)}" alt="${escapeHtml(ticketTitle(ticket))}">`;
-  } else if (localDocument) {
-    preview = `<iframe class="ticket-dialog__preview" src="${escapeHtml(localDocument)}" title="${escapeHtml(ticketTitle(ticket))}" sandbox="allow-same-origin" referrerpolicy="no-referrer"></iframe>`;
-  }
-  const links = [
-    localDocument ? `<a href="${escapeHtml(localDocument)}" target="_blank" rel="noopener noreferrer">在新窗口打开票据 ↗</a>` : "",
-    externalDocument ? `<a href="${escapeHtml(externalDocument)}" target="_blank" rel="noopener noreferrer">${escapeHtml(document?.label || "查看票据")} ↗</a>` : "",
-    officialUrl ? `<a href="${escapeHtml(officialUrl)}" target="_blank" rel="noopener noreferrer">打开官方页面 ↗</a>` : ""
-  ].filter(Boolean).join("");
-  $("#ticket-dialog-body").innerHTML = `
-    <p class="ticket-dialog__status">${escapeHtml(isTicketPurchased(ticket) ? "已标记购票" : ticketRequirement(ticket))}</p>
-    ${ticketGuidance(ticket) ? `<p class="ticket-dialog__guidance">${escapeHtml(ticketGuidance(ticket))}</p>` : ""}
-    ${preview || (!links ? `<p class="ticket-dialog__empty">当前没有可预览的票据文件或官方链接。</p>` : "")}
-    ${links ? `<div class="ticket-dialog__links">${links}</div>` : ""}`;
-  if (typeof dialog.showModal === "function") dialog.showModal();
-  else dialog.setAttribute("open", "");
-  $("#ticket-dialog-close").focus();
-}
-
-function setupTicketDialog() {
-  const dialog = $("#ticket-dialog");
-  if (!dialog) return;
-  const close = () => {
-    if (typeof dialog.close === "function" && dialog.open) dialog.close();
-    else dialog.removeAttribute("open");
-  };
-  $("#ticket-dialog-close").onclick = close;
-  dialog.addEventListener("click", (event) => { if (event.target === dialog) close(); });
-  dialog.addEventListener("close", () => {
-    const body = $("#ticket-dialog-body");
-    if (!body.querySelector(".ticket-dialog__preview--pdf")) body.replaceChildren();
-    ticketDialogOpener?.focus({ preventScroll: true });
-    ticketDialogOpener = null;
-  });
-}
-
-function setupPlaceMap() {
-  const panel = $("#place-map");
-  const frame = $("#place-map-frame");
-  let opener;
-  let previousOverflow = "";
-  const close = () => {
-    panel.hidden = true;
-    frame.src = "about:blank";
-    document.body.style.overflow = previousOverflow;
-    opener?.focus();
-  };
-  document.addEventListener("click", (event) => {
-    const link = event.target.closest("button[data-map-query]");
-    if (!link) return;
-    event.preventDefault();
-    opener = link;
-    $("#place-map-title").textContent = link.dataset.mapLabel;
-    $("#place-map-external").href = safeExternalUrl(link.dataset.mapUrl) || mapsSearch(link.dataset.mapQuery);
-    frame.title = `${link.dataset.mapLabel} Google Maps`;
-    frame.src = `https://maps.google.com/maps?q=${encodeURIComponent(link.dataset.mapQuery)}&output=embed`;
-    previousOverflow = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
-    panel.hidden = false;
-    $("#place-map-close").focus();
-  });
-  $("#place-map-close").onclick = close;
-  panel.addEventListener("click", (event) => { if (event.target === panel) close(); });
-  panel.addEventListener("keydown", (event) => {
-    if (event.key === "Escape") close();
-    if (event.key === "Tab") {
-      const first = $("#place-map-close");
-      const last = $("#place-map-external");
-      if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
-      else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
-    }
-  });
-}
-
-function startCountdowns() {
-  if (moduleEnabled("flights")) updateFlightCountdowns();
-  if (moduleEnabled("driving")) updateRentalCountdown();
-  if (!moduleEnabled("flights") && !moduleEnabled("driving")) return;
-  state.countdownTimer = window.setInterval(() => {
-    if (moduleEnabled("flights")) updateFlightCountdowns();
-    if (moduleEnabled("driving")) updateRentalCountdown();
-  }, 1000);
-}
-
-function preloadDefaultRouteMap() {
-  const routeMap = state.data?.routeMap;
-  const source = travelMapSource(routeMap, routeMap?.defaultRegionId);
-  if (!source?.baseImage) return;
-  const image = new Image();
-  image.decoding = "async";
-  image.fetchPriority = "high";
-  image.src = source.baseImage;
-  state.routeMapPreload = image;
-}
-
-async function init() {
-  try {
-    const response = await fetch("trip-data.json", { cache: "no-store" });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    state.data = await response.json();
-    state.config = normalizeTripConfig(state.data.config);
-    window.TRAVEL_PLAN_CONFIG = state.config;
-    window.TRAVEL_PLAN_DATA = state.data;
-    document.dispatchEvent(new CustomEvent("travel-data-ready", { detail: state.data }));
-    applyModuleConfig();
-    if (moduleEnabled("overview")) preloadDefaultRouteMap();
-    renderHero();
-    if (moduleEnabled("flights")) renderFlights();
-    if (moduleEnabled("overview")) setupRouteExplorer();
-    if (moduleEnabled("itinerary")) {
-      setupPlaceMap();
-      setupTicketDialog();
-    }
-    if (moduleEnabled("todo") || moduleEnabled("itinerary")) {
-      createRuntimeAdapters();
-      try {
-        await loadSharedState();
-      } catch (error) {
-        console.error(`${state.config.persistence.mode === "d1" ? "Shared" : "Local"} runtime data could not be loaded`, error);
-        state.todos = [];
-        state.purchasedTickets = new Set();
-      }
-    }
-    // Ensure todos are populated (fallback)
-    loadTodoState();
-    if (moduleEnabled("itinerary")) renderTimeline();
-    if (moduleEnabled("driving")) renderRental();
-    if (moduleEnabled("todo")) renderTravelPrep();
-    if (moduleEnabled("ledger")) {
-      await window.TravelLedger?.init?.({ tripId: state.data.metadata.tripId, config: state.config });
-    }
-  var sgDlg = $('#seat-guide-dialog');
-  if (sgDlg) {
-    $('#seat-guide-dialog-close').onclick = function() {
-      if (typeof sgDlg.close === 'function' && sgDlg.open) sgDlg.close(); else sgDlg.removeAttribute('open');
-    };
-    sgDlg.addEventListener('click', function(ev) { if (ev.target === sgDlg) { if (typeof sgDlg.close === 'function' && sgDlg.open) sgDlg.close(); else sgDlg.removeAttribute('open'); } });
-  }
-    startCountdowns();
-  } catch (error) {
-    console.error("Travel data could not be loaded", error);
-    $("#loading-error").hidden = false;
-  }
-}
-
-document.addEventListener("DOMContentLoaded", init);
+    <div class="drive-note-panel" id="drive-note-content"><ul>${o.checklist}</ul></div>`,c.onclick=n=>{const d=n.target.closest("button[data-drive-note]");if(!d)return;const f=d.getAttribute("aria-expanded")==="true";$$("button[data-drive-note]",c).forEach(l=>l.setAttribute("aria-expanded",String(l===d&&!f)));const p=$(".drive-note-panel",c);p.hidden=f,f||(p.innerHTML=`<ul>${o[d.dataset.driveNote]}</ul>`)}}function updateRentalCountdown(){const e=state.data.groundTransport.rentalCar.dropoff,t=new Date(`${e.date}T${e.time}:00${e.utcOffset}`),a=t.getTime()-Date.now();$("#return-deadline-timer").textContent=a>0?`\u8DDD\u8FD8\u8F66\u622A\u6B62 ${preciseCountdownText(t)}`:"\u9884\u7EA6\u8FD8\u8F66\u65F6\u95F4\u5DF2\u8FC7 \xB7 \u5982\u5C1A\u672A\u8FD8\u8F66\uFF0C\u8BF7\u7ACB\u5373\u8054\u7CFB\u79DF\u8F66\u516C\u53F8",$(".return-deadline").classList.toggle("is-urgent",a<=864e5);const r=$("#rental-countdown");if(!r)return;const i=rentalStatus(state.data.groundTransport.rentalCar);$("span",r).textContent=i.label,$("strong",r).textContent=i.complete?`\u8BF7\u7ACB\u5373\u8054\u7CFB ${state.data.groundTransport.rentalCar.company}`:countdownText(i.target)}function loadTodoState(){state.todos=(state.data.preTrip?.packingItems||[]).map((e,t)=>({id:e.id||`pack-${t}`,text:e.text,completed:!1,group:e.group||""}))}function createRuntimeAdapters(){const e=window.TravelRuntimeStorage;if(!e?.createAdapter)throw new Error("runtime-storage.js is required");const t=state.config.persistence||{mode:"local"},a=new Set(Array.isArray(t.sharedCollections)?t.sharedCollections:["todos","tickets","ledger"]),r=state.data.metadata.tripId,i=[...moduleEnabled("todo")?["todos"]:[],...moduleEnabled("itinerary")?["tickets"]:[]],s=i.filter(d=>t.mode!=="d1"||!a.has(d)),o=i.filter(d=>t.mode==="d1"&&a.has(d)),c=s.length?e.createAdapter({mode:"local",tripId:r,collections:s}):null,n=o.length?e.createAdapter({mode:"d1",tripId:r,apiBase:t.apiBase||"/api/trip",collections:o}):null;state.runtimeAdapters={},s.forEach(d=>{state.runtimeAdapters[d]=c}),o.forEach(d=>{state.runtimeAdapters[d]=n})}async function loadSharedState(){const e=[...new Set(Object.values(state.runtimeAdapters).filter(Boolean))],t=state.runtimeAdapters.todos;let a=!0;if(t?.mode==="local"&&t.storageKey)try{a=localStorage.getItem(t.storageKey)!==null}catch{a=!1}const r=await Promise.all(e.map(async n=>[n,await n.load()])),i=n=>r.find(([d])=>d===state.runtimeAdapters[n])?.[1]||{},s=i("todos"),o=i("tickets");state.todos=Array.isArray(s.todos)?s.todos:[],state.purchasedTickets=new Set((Array.isArray(o.tickets)?o.tickets:[]).filter(n=>n.completed).map(n=>n.id));const c=state.data.preTrip?.todoItems||state.data.preTrip?.packingItems||[];t?.mode==="local"&&!a&&!state.todos.length&&c.length&&(state.todos=c.map((n,d)=>({id:String(n.id||`todo-initial-${d+1}`),text:String(n.text||n.title||"").trim(),completed:!!n.completed,group:n.group||""})).filter(n=>n.text),await Promise.all(state.todos.map(n=>t.applyChange("todos",n,"upsert"))))}async function saveSharedChange(e,t,a="upsert"){const r=state.runtimeAdapters[e];return r?r.applyChange(e,t,a):null}function saveTodoState(){return Promise.all(state.todos.map(e=>saveSharedChange("todos",e)))}function renderTodoList(){const t=state.todos.filter(n=>n.completed).length+" / "+state.todos.length;$("#todo-progress").textContent=t;const a=$("#todo-progress-badge");a&&(a.textContent=t);const r={\u51FA\u95E8\u5FC5\u5907:"\u{1F9F3}",\u8863\u670D:"\u{1F455}",\u6444\u5F71\u8BBE\u5907:"\u{1F4F7}",\u6D17\u6F31\u836F\u54C1:"\u{1F48A}","\u8BC1\u4EF6&\u5361":"\u{1F4CB}",\u7279\u522B\u63D0\u9192:"\u26A0\uFE0F"};function i(n){return n.includes("\u62A4\u7167")?"\u{1F6C2}":n.includes("\u5145\u7535")?"\u{1F50C}":n.includes("\u7535\u8BDD\u5361")?"\u{1F4F1}":n.includes("\u6362\u6C47")||n.includes("\u73B0\u91D1")?"\u{1F4B5}":n.includes("\u6F5C\u6C34")?"\u{1F93F}":n.includes("\u5185\u8863")?"\u{1F459}":n.includes("\u77ED\u8896")?"\u{1F455}":n.includes("\u77ED\u88E4")?"\u{1FA73}":n.includes("\u978B\u5B50")?"\u{1F45F}":n.includes("\u9632\u6652\u670D")?"\u{1F9E5}":n.includes("\u592A\u9633\u5E3D")?"\u{1F9E2}":n.includes("\u53E3\u7F69")?"\u{1F637}":n.includes("\u58A8\u955C")||n.includes("\u773C\u955C")?"\u{1F576}\uFE0F":n.includes("\u96E8\u4F1E")||n.includes("\u96E8\u8863")?"\u2602\uFE0F":n.includes("\u76F8\u673A")?"\u{1F4F8}":n.includes("\u65E0\u4EBA\u673A")?"\u{1F6F8}":n.includes("Action3")?"\u{1F3A5}":n.includes("\u84DD\u7259")?"\u{1F3A7}":n.includes("\u7B14\u8BB0\u672C")?"\u{1F4BB}":n.includes("\u8BFB\u5361")?"\u{1F4BE}":n.includes("\u7259\u5237")||n.includes("\u7259\u818F")?"\u{1FAA5}":n.includes("\u9632\u6652\u971C")?"\u{1F9F4}":n.includes("\u5243\u987B")?"\u{1FA92}":n.includes("\u6025\u6551")?"\u{1FA79}":n.includes("\u6655\u8F66")||n.includes("\u836F\u54C1")||n.includes("\u80A0\u80C3")||n.includes("\u611F\u5192")||n.includes("\u6D88\u708E")||n.includes("\u8FC7\u654F")?"\u{1F48A}":n.includes("Visa")||n.includes("\u94F6\u8054")?"\u{1F4B3}":n.includes("\u6253\u5370\u7B7E\u8BC1")?"\u{1F5A8}\uFE0F":n.includes("\u884C\u7A0B\u5355")?"\u{1F3AB}":n.includes("\u5BA0\u7269")?"\u{1F431}":n.includes("\u5165\u5883")?"\u{1F6E9}\uFE0F":"\u{1F4CC}"}const s={};state.todos.forEach(n=>{const d=n.group||"\u5176\u4ED6";s[d]||(s[d]=[]),s[d].push(n)});const o=state.data.preTrip?.packingGroups||Object.keys(s);let c="";o.forEach(n=>{const d=s[n];if(!d||!d.length)return;const f=r[n]||"\u{1F4CC}";c+='<div class="prep-section"><h3>'+f+" "+escapeHtml(n)+'</h3><div class="prep-grid">',d.forEach(p=>{const l=p.completed;c+='<div class="prep-card'+(l?" is-done":"")+'" data-todo-id="'+escapeHtml(p.id)+'"><span class="prep-icon">'+i(p.text)+'</span><span class="prep-text">'+escapeHtml(p.text)+'</span><input type="checkbox" '+(l?"checked":"")+' aria-label="\u5B8C\u6210\uFF1A'+escapeHtml(p.text)+'"></div>'}),c+="</div></div>"}),Object.keys(s).length||(c='<p class="todo-empty">\u8FD8\u6CA1\u6709\u51C6\u5907\u4E8B\u9879\uFF0C\u6DFB\u52A0\u7B2C\u4E00\u9879\u5427\u3002</p>'),$("#todo-list").innerHTML=c}function showSeatGuide(e){var t=state.data.flights.find(function(h){return h.id===e});if(!t||!t.aircraft)return;var a=t.aircraft,r=a.checkIn.online?'<span class="checkin-card__online">\u53EF\u7EBF\u4E0A\u503C\u673A</span>':'<span class="checkin-card__offline">\u4EC5\u67DC\u53F0</span>',i=a.checkIn.online?"\u51FA\u53D1\u524D"+escapeHtml(a.checkIn.opensBefore)+"\u5F00\u653E":"\u4E0D\u652F\u6301\u7EBF\u4E0A\u503C\u673A",s=a.cols||[],o=a.aisles||[],c=a.rows||0,n=a.rowOffset||0,d=a.ratings?.good||[],f=a.ratings?.bad||[],p=a.ratings?.warn||[],l=a.ratings?.reasons||{};function u(h){return'<svg viewBox="0 0 32 36" class="sm-icon"><rect x="4" y="0" width="24" height="20" rx="6" fill="'+h+'"/><rect x="2" y="16" width="28" height="14" rx="4" fill="'+h+'"/><rect x="0" y="18" width="5" height="10" rx="2" fill="'+h+'" opacity=".7"/><rect x="27" y="18" width="5" height="10" rx="2" fill="'+h+'" opacity=".7"/></svg>'}for(var g={good:"#4caf50",warn:"#f4b740",bad:"#e57373",std:"#c8cdd2"},m="",y=1;y<=c;y++){var b=y+n;m+='<div class="sm-row">',m+='<span class="sm-rownum">'+b+"</span>",s.forEach(function(h,C){o.indexOf(C)>-1&&(m+='<span class="sm-gap"></span>');var w=String(y)+h,x=d.indexOf(w)>=0,S=f.indexOf(w)>=0,L=p.indexOf(w)>=0,A=x?g.good:S?g.bad:L?g.warn:g.std,E=l[w]||"",I=b+h;m+='<span class="sm-seatwrap" title="'+escapeHtml(E)+'">'+u(A)+'<span class="sm-label">'+escapeHtml(I)+"</span></span>"}),m+='<span class="sm-rownum sm-rownum-r">'+b+"</span>",m+="</div>"}var k='<div class="seatmap2"><div class="seatmap2__head"><span class="seatmap2__nose">\u25B2 \u673A\u5934</span></div><div class="seatmap2__body">'+m+'</div><div class="seatmap2__foot"><span class="seatmap2__tail">\u25BC \u673A\u5C3E</span></div><div class="seatmap2__legend"><span class="sml2">'+u(g.good)+'\u63A8\u8350</span><span class="sml2">'+u(g.warn)+'\u7559\u610F</span><span class="sml2">'+u(g.bad)+'\u907F\u5F00</span><span class="sml2">'+u(g.std)+'\u6807\u51C6</span></div><p class="seatmap2__note">\u70B9\u51FB/\u60AC\u505C\u5F69\u8272\u5EA7\u4F4D\u67E5\u770B\u7406\u7531 \xB7 \u793A\u610F\u56FE\uFF0C\u5B9E\u9645\u4EE5\u822A\u53F8\u4E3A\u51C6</p></div>',_='<div class="checkin-card"><div class="checkin-card__method">'+i+r+'</div><div class="checkin-card__note">'+escapeHtml(a.checkIn.method)+" \xB7 "+escapeHtml(a.checkIn.note)+"</div></div>"+k+'<div class="seat-guide__row" style="margin-top:12px"><div class="seat-guide__label"><span class="dot dot-blue"></span> \u5EA7\u4F4D\u89C4\u683C</div><div class="seat-guide__item"><span class="sg-seat">\u95F4\u8DDD '+escapeHtml(a.seatPitch)+" \xB7 \u5BBD\u5EA6 "+escapeHtml(a.seatWidth)+" \xB7 "+escapeHtml(a.layout)+" | "+escapeHtml(String(a.totalSeats))+"\u5EA7</span></div></div>"+(a.tips?'<div class="seat-guide__tips">'+escapeHtml(a.tips)+"</div>":""),v=t.flightNumber+" \xB7 "+t.airline.nameZh+" \xB7 "+a.type;$("#seat-guide-dialog-title").textContent=v,$("#seat-guide-dialog-body").innerHTML=_;var T=$("#seat-guide-dialog");typeof T.showModal=="function"?T.showModal():T.setAttribute("open","")}function renderTravelPrep(){renderTodoList(),$("#todo-form").onsubmit=e=>{e.preventDefault();const t=$("#todo-input"),a=t.value.trim();a&&(state.todos.push({id:`todo-${Date.now()}-${Math.random().toString(36).slice(2,7)}`,text:a,completed:!1}),t.value="",saveSharedChange("todos",state.todos.at(-1)).catch(console.error),renderTodoList())},$("#todo-list").onchange=e=>{const t=e.target.closest("[data-todo-id]");if(!t||!e.target.matches("input[type='checkbox']"))return;const a=state.todos.find(r=>r.id===t.dataset.todoId);a.completed=e.target.checked,saveSharedChange("todos",a).catch(console.error),renderTodoList()},$("#todo-list").onclick=e=>{}}function safeExternalUrl(e){const t=String(e||"").trim();if(!t)return"";try{const a=new URL(t,location.href);return["http:","https:"].includes(a.protocol)?a.href:""}catch{return""}}function localAssetUrl(e){const t=String(e||"").trim();if(!t||t.startsWith("//")||/^[a-z][a-z0-9+.-]*:/i.test(t))return"";try{const a=new URL(t,location.href);return a.origin===location.origin?a.href:""}catch{return""}}let ticketDialogOpener=null;function openTicketDialog(e,t){const a=state.data.ticketPlanning?.items?.find(p=>p.id===e),r=$("#ticket-dialog");if(!a||!r)return;ticketDialogOpener=t||null,$("#ticket-dialog-title").textContent=ticketTitle(a);const i=ticketDocument(a),s=localAssetUrl(i?.url),o=s?"":safeExternalUrl(i?.url),c=safeExternalUrl(a.officialUrl||a.booking?.officialUrl||a.booking?.purchaseUrl),n=s.split(/[?#]/)[0].split(".").at(-1)?.toLocaleLowerCase();let d="";s&&["png","jpg","jpeg","webp","gif","svg"].includes(n)?d=`<img class="ticket-dialog__preview" src="${escapeHtml(s)}" alt="${escapeHtml(ticketTitle(a))}">`:s&&(d=`<iframe class="ticket-dialog__preview" src="${escapeHtml(s)}" title="${escapeHtml(ticketTitle(a))}" sandbox="allow-same-origin" referrerpolicy="no-referrer"></iframe>`);const f=[s?`<a href="${escapeHtml(s)}" target="_blank" rel="noopener noreferrer">\u5728\u65B0\u7A97\u53E3\u6253\u5F00\u7968\u636E \u2197</a>`:"",o?`<a href="${escapeHtml(o)}" target="_blank" rel="noopener noreferrer">${escapeHtml(i?.label||"\u67E5\u770B\u7968\u636E")} \u2197</a>`:"",c?`<a href="${escapeHtml(c)}" target="_blank" rel="noopener noreferrer">\u6253\u5F00\u5B98\u65B9\u9875\u9762 \u2197</a>`:""].filter(Boolean).join("");$("#ticket-dialog-body").innerHTML=`
+    <p class="ticket-dialog__status">${escapeHtml(isTicketPurchased(a)?"\u5DF2\u6807\u8BB0\u8D2D\u7968":ticketRequirement(a))}</p>
+    ${ticketGuidance(a)?`<p class="ticket-dialog__guidance">${escapeHtml(ticketGuidance(a))}</p>`:""}
+    ${d||(f?"":'<p class="ticket-dialog__empty">\u5F53\u524D\u6CA1\u6709\u53EF\u9884\u89C8\u7684\u7968\u636E\u6587\u4EF6\u6216\u5B98\u65B9\u94FE\u63A5\u3002</p>')}
+    ${f?`<div class="ticket-dialog__links">${f}</div>`:""}`,typeof r.showModal=="function"?r.showModal():r.setAttribute("open",""),$("#ticket-dialog-close").focus()}function setupTicketDialog(){const e=$("#ticket-dialog");if(!e)return;const t=()=>{typeof e.close=="function"&&e.open?e.close():e.removeAttribute("open")};$("#ticket-dialog-close").onclick=t,e.addEventListener("click",a=>{a.target===e&&t()}),e.addEventListener("close",()=>{const a=$("#ticket-dialog-body");a.querySelector(".ticket-dialog__preview--pdf")||a.replaceChildren(),ticketDialogOpener?.focus({preventScroll:!0}),ticketDialogOpener=null})}function setupPlaceMap(){const e=$("#place-map"),t=$("#place-map-frame");let a,r="";const i=()=>{e.hidden=!0,t.src="about:blank",document.body.style.overflow=r,a?.focus()};document.addEventListener("click",s=>{const o=s.target.closest("button[data-map-query]");o&&(s.preventDefault(),a=o,$("#place-map-title").textContent=o.dataset.mapLabel,$("#place-map-external").href=safeExternalUrl(o.dataset.mapUrl)||mapsSearch(o.dataset.mapQuery),t.title=`${o.dataset.mapLabel} Google Maps`,t.src=`https://maps.google.com/maps?q=${encodeURIComponent(o.dataset.mapQuery)}&output=embed`,r=document.body.style.overflow,document.body.style.overflow="hidden",e.hidden=!1,$("#place-map-close").focus())}),$("#place-map-close").onclick=i,e.addEventListener("click",s=>{s.target===e&&i()}),e.addEventListener("keydown",s=>{if(s.key==="Escape"&&i(),s.key==="Tab"){const o=$("#place-map-close"),c=$("#place-map-external");s.shiftKey&&document.activeElement===o?(s.preventDefault(),c.focus()):!s.shiftKey&&document.activeElement===c&&(s.preventDefault(),o.focus())}})}function startCountdowns(){moduleEnabled("flights")&&updateFlightCountdowns(),moduleEnabled("driving")&&updateRentalCountdown(),!(!moduleEnabled("flights")&&!moduleEnabled("driving"))&&(state.countdownTimer=window.setInterval(()=>{moduleEnabled("flights")&&updateFlightCountdowns(),moduleEnabled("driving")&&updateRentalCountdown()},1e3))}function preloadDefaultRouteMap(){const e=state.data?.routeMap,t=travelMapSource(e,e?.defaultRegionId);if(!t?.baseImage)return;const a=new Image;a.decoding="async",a.fetchPriority="high",a.src=t.baseImage,state.routeMapPreload=a}async function init(){try{const t=await fetch("trip-data.json",{cache:"no-store"});if(!t.ok)throw new Error(`HTTP ${t.status}`);if(state.data=await t.json(),state.config=normalizeTripConfig(state.data.config),window.TRAVEL_PLAN_CONFIG=state.config,window.TRAVEL_PLAN_DATA=state.data,document.dispatchEvent(new CustomEvent("travel-data-ready",{detail:state.data})),applyModuleConfig(),moduleEnabled("overview")&&preloadDefaultRouteMap(),renderHero(),moduleEnabled("flights")&&renderFlights(),moduleEnabled("overview")&&setupRouteExplorer(),moduleEnabled("itinerary")&&(setupPlaceMap(),setupTicketDialog()),moduleEnabled("todo")||moduleEnabled("itinerary")){createRuntimeAdapters();try{await loadSharedState()}catch(a){console.error(`${state.config.persistence.mode==="d1"?"Shared":"Local"} runtime data could not be loaded`,a),state.todos=[],state.purchasedTickets=new Set}}loadTodoState(),moduleEnabled("itinerary")&&renderTimeline(),moduleEnabled("driving")&&renderRental(),moduleEnabled("todo")&&renderTravelPrep(),moduleEnabled("ledger")&&await window.TravelLedger?.init?.({tripId:state.data.metadata.tripId,config:state.config});var e=$("#seat-guide-dialog");e&&($("#seat-guide-dialog-close").onclick=function(){typeof e.close=="function"&&e.open?e.close():e.removeAttribute("open")},e.addEventListener("click",function(a){a.target===e&&(typeof e.close=="function"&&e.open?e.close():e.removeAttribute("open"))})),startCountdowns()}catch(t){console.error("Travel data could not be loaded",t),$("#loading-error").hidden=!1}}document.addEventListener("DOMContentLoaded",init);
