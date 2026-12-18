@@ -79,9 +79,8 @@ const state={data:null,config:null,runtimeAdapters:{},expandedDay:null,countdown
       <span class="day-dot" aria-hidden="true"></span>
       <button class="day-toggle" type="button" aria-expanded="${i}" aria-controls="day-detail-${e.day}">
         <span>
-          <span class="day-head"><span class="day-meta">DAY ${String(e.day).padStart(2,"0")} \xB7 ${escapeHtml(formatCompactDate(e.date))}${a?" \xB7 \u4ECA\u5929":""}</span> <span class="day-title">${escapeHtml(e.title)}</span>
+          <span class="day-head"><span class="day-meta">DAY ${String(e.day).padStart(2,"0")} \xB7 ${escapeHtml(formatCompactDate(e.date))}${a?" \xB7 \u4ECA\u5929":""}</span> <span class="day-title">${escapeHtml(e.title)}</span>${e.tour?`<span class="day-tour-tag"><span class="day-tour-tag__icon">\u{1F690}</span> ${escapeHtml(e.tour)}</span>`:""}</span>
           <span class="day-locations">${escapeHtml(e.locations.join(" \u2192 "))}</span>
-          ${e.tour?`<span class="day-tour-tag"><span class="day-tour-tag__icon">\u{1F690}</span> ${escapeHtml(e.tour)}</span>`:""}
           ${p}
         </span>
         <span class="day-chevron" aria-hidden="true">+</span>
