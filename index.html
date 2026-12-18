@@ -9,21 +9,21 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="default">
   <title>2025五一印尼 · 火山与海洋</title>
   <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@5/dist/maplibre-gl.css">
-  <link rel="stylesheet" href="styles.css?v=20261217-2358">
-  <link rel="stylesheet" href="ledger.css?v=20261217-2358">
-  <link rel="stylesheet" href="maplibre-travel.css?v=20261217-2358">
+  <link rel="stylesheet" href="styles.css?v=20261218-2044">
+  <link rel="stylesheet" href="ledger.css?v=20261218-2044">
+  <link rel="stylesheet" href="maplibre-travel.css?v=20261218-2044">
   <script src="https://unpkg.com/maplibre-gl@5/dist/maplibre-gl.js" defer></script>
   
-  <script src="runtime-storage.js?v=20261217-2358" defer></script>
-  <script src="overview-map.js?v=20261217-2358" defer></script>
-  <script src="route-ui.js?v=20261217-2358" defer></script>
-  <script src="app.js?v=20261217-2358" defer></script>
-  <script src="ticket-pdf-preview.js?v=20261217-2358" defer></script>
-  <script src="ledger.js?v=20261217-2358" defer></script>
-  <script src="lang-toggle.js?v=20261217-2358" defer></script>
-  <script src="maplibre-travel.js?v=20261217-2358" defer></script>
-  <script src="carousel-nav.js?v=20261217-2358" defer></script>
-  <script src="site-navigation.js?v=20261217-2358" defer></script>
+  <script src="runtime-storage.js?v=20261218-2044" defer></script>
+  <script src="overview-map.js?v=20261218-2044" defer></script>
+  <script src="route-ui.js?v=20261218-2044" defer></script>
+  <script src="app.js?v=20261218-2044" defer></script>
+  <script src="ticket-pdf-preview.js?v=20261218-2044" defer></script>
+  <script src="ledger.js?v=20261218-2044" defer></script>
+  <script src="lang-toggle.js?v=20261218-2044" defer></script>
+  <script src="maplibre-travel.js?v=20261218-2044" defer></script>
+  <script src="carousel-nav.js?v=20261218-2044" defer></script>
+  <script src="site-navigation.js?v=20261218-2044" defer></script>
 </head>
 <body>
   <a class="skip-link" id="skip-link" href="#main">跳到主要内容</a>
@@ -65,7 +65,7 @@
       </div>
       <div class="flight-carousel" id="flight-carousel" aria-label="航班卡片，可左右滑动"></div>
       <div class="carousel-dots" id="flight-dots" aria-hidden="true"></div>
-    </section>
+      </section>
 
     <section class="section route-section" id="route" aria-labelledby="route-title" data-module="overview" hidden>
       <div class="section-heading">
@@ -103,7 +103,7 @@
   </main>
 
   <main class="prep-view" id="prep-view" data-site-view="prep" data-module="todo" hidden>
-    <section class="section prep-section" id="prep" aria-labelledby="prep-title">
+    <section class="section" id="prep" aria-labelledby="prep-title">
       <div class="section-heading">
         <div>
           <p class="section-kicker">BEFORE WE GO</p>
@@ -111,15 +111,27 @@
         </div>
         <span class="soft-label" id="todo-progress">0 / 0</span>
       </div>
-      <form class="todo-form" id="todo-form">
-        <input id="todo-input" type="text" maxlength="80" placeholder="添加一项准备事项" aria-label="准备事项">
-        <button type="submit">添加</button>
-      </form>
-      <div class="todo-list" id="todo-list"></div>
-      <div class="app-section">
-        <h3>📱 必备APP</h3>
-        <p class="app-hint">标注"提前装"的在出发前下载好；"落地装"的到印尼后下载</p>
-        <div class="prep-grid">
+
+      <div class="prep-block" id="prep-packing-block">
+        <div class="prep-block__head">
+          <span class="prep-block__icon">🧳</span>
+          <h3>行李清单</h3>
+          <span class="prep-block__badge" id="todo-progress-badge">0 / 0</span>
+        </div>
+        <form class="todo-form" id="todo-form">
+          <input id="todo-input" type="text" maxlength="80" placeholder="添加一项准备事项" aria-label="准备事项">
+          <button type="submit">添加</button>
+        </form>
+        <div class="todo-list" id="todo-list"></div>
+      </div>
+
+      <div class="prep-block" id="prep-apps-block">
+        <div class="prep-block__head">
+          <span class="prep-block__icon">📱</span>
+          <h3>必备 APP</h3>
+        </div>
+        <p class="prep-block__hint">标注"提前装"的在出发前下载好；"落地装"的到印尼后下载</p>
+        <div class="prep-block__body">
           <div class="app-card app-pre"><span class="app-icon">🚗</span><div class="app-info"><strong>Grab</strong><small>打车/外卖，东南亚滴滴</small></div><span class="app-tag tag-pre">提前装</span><span class="app-channel">国内App Store</span></div>
           <div class="app-card app-pre"><span class="app-icon">💬</span><div class="app-info"><strong>WhatsApp</strong><small>联系酒店/向导/船家</small></div><span class="app-tag tag-pre">提前装</span><span class="app-channel">国内可下载</span></div>
           <div class="app-card app-pre"><span class="app-icon">🎫</span><div class="app-info"><strong>Klook / Trip.com</strong><small>景点门票、船票预订</small></div><span class="app-tag tag-pre">提前装</span><span class="app-channel">国内可下载</span></div>
@@ -128,9 +140,13 @@
           <div class="app-card app-post"><span class="app-icon">🌐</span><div class="app-info"><strong>Google 翻译</strong><small>到巴厘岛后下离线印尼语包</small></div><span class="app-tag tag-post">落地装</span><span class="app-channel">Google Play / APK</span></div>
         </div>
       </div>
-      <div class="visa-section">
-        <h3>🛂 签证办理</h3>
-        <p class="visa-hint">数据来源：中国驻印尼大使馆（2024.6）+ 印尼移民局官网。每次发布前需检索确认政策无变动。</p>
+
+      <div class="prep-block" id="prep-visa-block">
+        <div class="prep-block__head">
+          <span class="prep-block__icon">🛂</span>
+          <h3>签证办理</h3>
+        </div>
+        <p class="prep-block__hint">数据来源：中国驻印尼大使馆（2024.6）+ 印尼移民局官网。每次发布前需检索确认政策无变动。</p>
         <ol class="visa-steps">
           <li><strong>出发前 3–5 天</strong>：登录 <a href="https://evisa.imigrasi.go.id/" target="_blank" rel="noopener">evisa.imigrasi.go.id</a> 申请电子落地签（e-VOA），上传护照首页 + 证件照，在线支付 <b>500,000 IDR（约 230 RMB）</b>，24–72h 出签 PDF</li>
           <li><strong>入境时</strong>：出示 e-VOA PDF / 打印件 + 返程机票 + 酒店预订单，巴厘岛/雅加达机场支持自助通关闸机</li>
@@ -159,6 +175,17 @@
       <button type="button" id="ticket-dialog-close" aria-label="关闭门票详情">关闭</button>
     </header>
     <div class="ticket-dialog__body" id="ticket-dialog-body"></div>
+  </dialog>
+
+  <dialog class="seat-guide-dialog" id="seat-guide-dialog" aria-labelledby="seat-guide-dialog-title">
+    <header>
+      <div>
+        <span>值机选座</span>
+        <h2 id="seat-guide-dialog-title"></h2>
+      </div>
+      <button type="button" id="seat-guide-dialog-close" aria-label="关闭值机选座">关闭</button>
+    </header>
+    <div class="seat-guide-dialog__body" id="seat-guide-dialog-body"></div>
   </dialog>
 
   <div class="place-map-overlay" id="place-map" hidden>
